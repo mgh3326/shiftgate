@@ -255,3 +255,17 @@ func TestBinarySymlinkRollbackRechecksLinkAtSavedCursor(t *testing.T) {
 		t.Fatalf("rolled back state = %+v", s)
 	}
 }
+
+func TestBinarySymlinkManualRollbackDistinguishesIdenticalTargets(t *testing.T) {
+	f := newSymlinkFixture(t)
+	// An explicit deploy can move the link even when the tag and bytes match.
+	const tag = "v1.0.0"
+	if _, err := f.gate.DeployBinary(t.Context(), "tool", tag); err != nil {
+		t.Fatal(err)
+	}
+	assertLinkTarget(t, f.path, newLinkTarget)
+	if _, err := f.gate.RollbackBinary(t.Context(), "tool"); err != nil {
+		t.Fatal(err)
+	}
+	assertLinkTarget(t, f.path, oldLinkTarget)
+}

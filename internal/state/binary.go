@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/mgh3326/shiftgate/internal/config"
@@ -121,6 +122,12 @@ func (s *BinaryState) Installed(path string) *BinaryRelease {
 
 func (s *BinaryState) Previous() *BinaryRelease {
 	for _, kept := range s.Kept {
+		if s.InstalledTarget != "" {
+			if filepath.Base(kept.Path) != s.InstalledTarget {
+				return &kept
+			}
+			continue
+		}
 		if kept.Tag != s.InstalledTag || kept.SHA256 != s.InstalledSHA256 {
 			return &kept
 		}
