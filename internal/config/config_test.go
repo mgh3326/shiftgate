@@ -3,6 +3,7 @@ package config_test
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mgh3326/shiftgate/internal/config"
 )
@@ -147,5 +148,37 @@ func TestPreDeployEnvFilesValidation(t *testing.T) {
 	s := cfg.Services[0]
 	if s.PreDeploy == nil || len(s.PreDeploy.EnvFiles) != 1 || s.PreDeploy.EnvFiles[0] != "/etc/shiftgate/migration.env" {
 		t.Fatalf("parsed pre_deploy.env_files mismatch: %+v", s.PreDeploy)
+	}
+}
+
+func TestRecordConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name, block, wantError string
+		timeout                time.Duration
+	}{
+		{"default", "{command: [/bin/true], target: oci}", "", 30 * time.Second},
+		{"valid", "{command: [/bin/true, arg], target: oci-2, timeout: 5m}", "", 5 * time.Minute},
+		{"relative", "{command: [bin/true], target: oci}", "record.command", 0},
+		{"empty", "{command: [], target: oci}", "record.command", 0},
+		{"bad target", "{command: [/bin/true], target: OCI}", "record.target", 0},
+		{"zero timeout", "{command: [/bin/true], target: oci, timeout: 0}", "record.timeout", 0},
+		{"short timeout", "{command: [/bin/true], target: oci, timeout: 999ms}", "record.timeout", 0},
+		{"long timeout", "{command: [/bin/true], target: oci, timeout: 301s}", "record.timeout", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := config.Parse([]byte(base + "\nrecord: " + tc.block + "\n"))
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("parse error = %v, want %s", err, tc.wantError)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r := f.Record; r == nil || r.Timeout.D() != tc.timeout || r.Command[0] != "/bin/true" {
+				t.Fatalf("record = %+v, want command /bin/true and timeout %s", r, tc.timeout)
+			}
+		})
 	}
 }

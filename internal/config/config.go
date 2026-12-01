@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -56,11 +57,19 @@ func (d Duration) D() time.Duration { return time.Duration(d) }
 // File is the whole services.yaml.
 type File struct {
 	StateDir      string     `yaml:"state_dir"`
+	Record        *Record    `yaml:"record"`
 	KeepDigests   int        `yaml:"keep_digests"`
 	PullWarnShare float64    `yaml:"pull_warn_share"`
 	Log           LogOptions `yaml:"log"`
 	HAProxy       HAProxy    `yaml:"haproxy"`
 	Services      []*Service `yaml:"services"`
+}
+
+// Record configures the optional post-operation command.
+type Record struct {
+	Command []string  `yaml:"command"`
+	Target  string    `yaml:"target"`
+	Timeout *Duration `yaml:"timeout"`
 }
 
 // LogOptions bounds the json-file logs of every container shiftgate runs.
@@ -237,6 +246,10 @@ func Parse(b []byte) (*File, error) {
 }
 
 func (f *File) defaults() {
+	if f.Record != nil && f.Record.Timeout == nil {
+		timeout := Duration(30 * time.Second)
+		f.Record.Timeout = &timeout
+	}
 	if f.StateDir == "" {
 		f.StateDir = "/var/lib/shiftgate"
 	}
@@ -355,9 +368,22 @@ const MaxKeepDigests = 50
 // DefaultPullWarnShare warns when more than 80% of image layers are new.
 const DefaultPullWarnShare = 0.8
 
+var recordTargetRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+
 func (f *File) validate() error {
 	var errs []error
 	bad := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
+	if r := f.Record; r != nil {
+		if len(r.Command) == 0 || !filepath.IsAbs(r.Command[0]) {
+			bad("record.command must start with an absolute path")
+		}
+		if !recordTargetRE.MatchString(r.Target) {
+			bad("record.target must match %s", recordTargetRE)
+		}
+		if r.Timeout.D() < time.Second || r.Timeout.D() > 5*time.Minute {
+			bad("record.timeout must be between 1s and 5m")
+		}
+	}
 	if !strings.HasPrefix(f.StateDir, "/") {
 		bad("state_dir must be absolute")
 	}
