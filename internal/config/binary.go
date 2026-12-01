@@ -13,15 +13,16 @@ import (
 )
 
 type Binary struct {
-	Name          string       `yaml:"name"`
-	GitHub        string       `yaml:"github"`
-	Asset         string       `yaml:"asset"`
-	RequireStatus []string     `yaml:"require_status"`
-	Recheck       *Duration    `yaml:"recheck"`
-	Version       []string     `yaml:"version"`
-	Layout        BinaryLayout `yaml:"layout"`
-	Keep          *int         `yaml:"keep"`
-	Timeout       *Duration    `yaml:"timeout"`
+	Name          string        `yaml:"name"`
+	Record        RecordSetting `yaml:"record"`
+	GitHub        string        `yaml:"github"`
+	Asset         string        `yaml:"asset"`
+	RequireStatus []string      `yaml:"require_status"`
+	Recheck       *Duration     `yaml:"recheck"`
+	Version       []string      `yaml:"version"`
+	Layout        BinaryLayout  `yaml:"layout"`
+	Keep          *int          `yaml:"keep"`
+	Timeout       *Duration     `yaml:"timeout"`
 }
 
 type BinaryLayout struct {
@@ -54,7 +55,7 @@ func (b *Binary) UnmarshalYAML(n *yaml.Node) error {
 		for i := 0; i < len(n.Content); i += 2 {
 			key := n.Content[i]
 			switch key.Value {
-			case "name", "github", "asset", "require_status", "recheck", "version", "keep", "timeout":
+			case "name", "record", "github", "asset", "require_status", "recheck", "version", "keep", "timeout":
 			case "layout":
 				layout := n.Content[i+1]
 				for layout.Kind == yaml.AliasNode {
