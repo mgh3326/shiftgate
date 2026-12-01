@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -73,48 +74,64 @@ func (g *Gate) githubStatus(ctx context.Context, repo, revision string, required
 	return reason
 }
 
+// maxStatusPages bounds the pages read for one commit.
+const maxStatusPages = 10
+
+// statusPage is one response of the combined commit status.
+type statusPage struct {
+	SHA        string         `json:"sha"`
+	TotalCount int            `json:"total_count"`
+	Statuses   []commitStatus `json:"statuses"`
+}
+
+// githubCommitStatus judges the required contexts of ref. It reads page 1
+// (per_page=100) and fetches further pages only while a required context has
+// not been seen and total_count says more statuses exist. Every page comes
+// from the configured API origin (links in the response are never followed),
+// must be readable, and must agree with page 1 on sha and total_count;
+// otherwise nothing is judged and the reason is status_unreadable.
 func (g *Gate) githubCommitStatus(ctx context.Context, repo, revision string, required []string) (commit, reason string) {
 	const unreadable = "status_unreadable"
 	base := g.GitHubBaseURL
 	if base == "" {
 		base = "https://api.github.com"
 	}
-	// GitHub's numbered pages can change between requests. Require every
-	// context in one response and request the largest supported page.
 	endpoint := strings.TrimRight(base, "/") + "/repos/" + repo + "/commits/" + revision + "/status?per_page=100"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return "", unreadable
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
 	client := http.Client{
 		Timeout: 10 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", unreadable
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", unreadable
-	}
-	var result struct {
-		SHA      string         `json:"sha"`
-		Statuses []commitStatus `json:"statuses"`
-	}
-	const maxBody = 1 << 20
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
-	if err != nil || len(body) > maxBody || json.Unmarshal(body, &result) != nil || result.Statuses == nil {
-		return "", unreadable
-	}
 	latest := make(map[string]commitStatus)
-	for _, status := range result.Statuses {
-		key := strings.ToLower(status.Context)
-		if prev, ok := latest[key]; !ok || status.CreatedAt.After(prev.CreatedAt) {
-			latest[key] = status
+	var first statusPage
+	returned := 0
+	for page := 1; ; page++ {
+		url := endpoint
+		if page > 1 {
+			url += "&page=" + strconv.Itoa(page)
+		}
+		got, ok := readStatusPage(ctx, &client, url)
+		if !ok {
+			return "", unreadable
+		}
+		if page == 1 {
+			first = got
+		} else if got.SHA != first.SHA || got.TotalCount != first.TotalCount {
+			return "", unreadable
+		}
+		returned += len(got.Statuses)
+		for _, status := range got.Statuses {
+			key := strings.ToLower(status.Context)
+			if prev, ok := latest[key]; !ok || status.CreatedAt.After(prev.CreatedAt) {
+				latest[key] = status
+			}
+		}
+		if allSeen(latest, required) || first.TotalCount <= returned {
+			break
+		}
+		if page == maxStatusPages || len(got.Statuses) == 0 {
+			return "", unreadable
 		}
 	}
 	var pending string
@@ -126,10 +143,43 @@ func (g *Gate) githubCommitStatus(ctx context.Context, repo, revision string, re
 				pending = "status_pending:" + name
 			}
 		case status.State == "failure" || status.State == "error":
-			return result.SHA, "status_failed:" + name
+			return first.SHA, "status_failed:" + name
 		case status.State != "success":
 			return "", unreadable
 		}
 	}
-	return result.SHA, pending
+	return first.SHA, pending
+}
+
+func allSeen(latest map[string]commitStatus, required []string) bool {
+	for _, name := range required {
+		if _, ok := latest[strings.ToLower(name)]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// readStatusPage reads one response, at most 1 MiB, without following redirects.
+func readStatusPage(ctx context.Context, client *http.Client, url string) (statusPage, bool) {
+	var result statusPage
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return result, false
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return result, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return result, false
+	}
+	const maxBody = 1 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	if err != nil || len(body) > maxBody || json.Unmarshal(body, &result) != nil || result.Statuses == nil {
+		return result, false
+	}
+	return result, true
 }
