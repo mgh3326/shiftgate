@@ -172,12 +172,12 @@ echo private-hook-stderr >&2
 	}
 }
 
-func binaryCLIWithPendingRestart(t *testing.T, restart string) (cli, state.Store) {
+func binaryCLIWithPendingRestart(t *testing.T, restart string, extraConfig string) (cli, state.Store) {
 	t.Helper()
 	c := binaryCLI(t, binaryEntry+`
     unit: {name: tool.service, scope: user}
     restart: [/unused/restart, /unused, "{op_id}"]
-`)
+`+extraConfig)
 	dir := filepath.Dir(c.config)
 	t.Setenv("PATH", dir+":/usr/bin:/bin")
 	for name, script := range map[string]string{
@@ -230,7 +230,7 @@ if mkdir "$1/first-restart" 2>/dev/null; then
     done
     : > "$1/orphan-done"
 fi
-`)
+`, "")
 	dir := filepath.Dir(c.config)
 	marker := filepath.Join(dir, "orphan-ready")
 	release := filepath.Join(dir, "orphan-release")
@@ -319,13 +319,81 @@ fi
 	}
 }
 
+func TestCLIBinaryOrphanRestartKeepsItsDeadline(t *testing.T) {
+	c, store := binaryCLIWithPendingRestart(t, `#!/bin/sh
+set -eu
+if mkdir "$1/first-restart" 2>/dev/null; then
+    trap '' TERM
+    printf '%s\n' "$$" > "$1/stuck-pid.tmp"
+    mv "$1/stuck-pid.tmp" "$1/stuck-pid"
+    exec /bin/sleep 30
+fi
+`, "    timeout: 3s\n")
+	parent := exec.Command(binary, "--config", c.config, "recover", "tool")
+	if err := parent.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waited := false
+	t.Cleanup(func() {
+		if !waited {
+			_ = parent.Process.Kill()
+			_ = parent.Wait()
+		}
+	})
+	marker := filepath.Join(filepath.Dir(c.config), "stuck-pid")
+	var pid int
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		data, err := os.ReadFile(marker)
+		if err == nil {
+			if _, err := fmt.Sscanf(string(data), "%d", &pid); err != nil || pid <= 0 {
+				t.Fatalf("invalid restart PID: %q (%v)", data, err)
+			}
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) || time.Now().After(deadline) {
+			t.Fatalf("wait for blocked restart: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	if err := parent.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	err := parent.Wait()
+	waited = true
+	if exit, ok := err.(*exec.ExitError); !ok || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+		t.Fatalf("parent was not SIGKILLed: %v", err)
+	}
+	if code, out := c.run("recover", "tool"); code != 75 {
+		t.Fatalf("recover before orphan deadline = %d, %q", code, out)
+	}
+	deadline = time.Now().Add(7 * time.Second)
+	for {
+		err := probeBinaryLock(store)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) || time.Now().After(deadline) {
+			t.Fatalf("orphan deadline did not release the lock: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("restart PID survived the orphan deadline: %v", err)
+	}
+	if code, out := c.run("recover", "tool"); code != 1 || !strings.Contains(out, "health_failed") {
+		t.Fatalf("recover after orphan deadline = %d, %q, want rollback completion", code, out)
+	}
+}
+
 func TestCLIBinaryRestartReleasesLockWithBackgroundChild(t *testing.T) {
 	c, store := binaryCLIWithPendingRestart(t, `#!/bin/sh
 set -eu
 [ "$2" = 0123456789abcdef ]
 /bin/sleep 30 </dev/null >/dev/null 2>&1 &
 printf '%s\n' "$!" > "$1/background-pid"
-`)
+`, "")
 	if code, out := c.run("recover", "tool"); code != 1 || !strings.Contains(out, "health_failed") {
 		t.Fatalf("recover with background child = %d, %q", code, out)
 	}

@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -9,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -37,18 +37,6 @@ type releaseFixture struct {
 	headGate       func()
 	requests       atomic.Int32
 	api, sum, dl   atomic.Int32
-}
-
-// The library tests re-execute the test binary with the real supervisor.
-func TestBinaryCommandSupervisorProcess(t *testing.T) {
-	for i, arg := range os.Args {
-		if arg == "--" && i+1 < len(os.Args) {
-			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
-			code := RunBinaryCommandSupervisor(ctx, os.Args[i+1:])
-			stop()
-			os.Exit(code)
-		}
-	}
 }
 
 func newReleaseFixture(t *testing.T) *releaseFixture {
@@ -99,10 +87,7 @@ binaries:
 		fmt.Fprintf(w, `{"sha":%q,"statuses":[{"context":"deploy-ok","state":%q}]}`, testCommit, f.status)
 	}))
 	t.Cleanup(api.Close)
-	f.gate = &Gate{
-		Cfg: cfg, Store: state.Store{Dir: cfg.StateDir}, GitHubWebBaseURL: web.URL, GitHubBaseURL: api.URL,
-		binarySupervisorArgv: []string{os.Args[0], "-test.run=^TestBinaryCommandSupervisorProcess$", "--"},
-	}
+	f.gate = &Gate{Cfg: cfg, Store: state.Store{Dir: cfg.StateDir}, GitHubWebBaseURL: web.URL, GitHubBaseURL: api.URL}
 	return f
 }
 
@@ -474,7 +459,59 @@ func TestBinaryRecordRetry(t *testing.T) {
 	}
 }
 
-func TestBinaryRecordReleasesLockWithBackgroundChild(t *testing.T) {
+func TestBinaryVersionChecksDoNotUseSupervisor(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.old()
+	f.gate.Cfg.Record = nil
+	f.gate.binarySupervisorArgv = []string{filepath.Join(t.TempDir(), "missing-supervisor")}
+	f.follow(0, FollowDeployed, "")
+	f.assertInstalled(f.latest)
+	result, err := f.gate.RollbackBinary(t.Context(), "tool")
+	if err != nil || result == nil || result.Action != FollowDeployed {
+		t.Fatalf("unitless rollback = %+v, %v", result, err)
+	}
+	f.assertInstalled("v1.0.0")
+}
+
+func TestBinaryRecordWaitDelayKillsBackgroundReader(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.write(f.run, `#!/bin/sh
+set -eu
+exec 5<&0
+/bin/sleep 30 <&5 >/dev/null 2>&1 &
+printf '%s\n' "$!" > "$1"
+`, 0o700)
+	lock, err := f.gate.Store.LockService("tool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Unlock()
+	timeout := config.Duration(14 * time.Second)
+	f.gate.Cfg.Record.Timeout = &timeout
+	err = f.gate.runRecordHook(t.Context(), f.gate.Cfg.Record, bytes.Repeat([]byte("x"), 8<<20), lock.File())
+	var pid int
+	if _, readErr := fmt.Sscanf(f.read(f.ready), "%d", &pid); readErr != nil || pid <= 0 {
+		t.Fatalf("invalid recorder helper PID: %q (%v)", f.read(f.ready), readErr)
+	}
+	if err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("record result = %v, want stdin wait failure", err)
+	}
+	assertBinaryRecordHelperGone(t, pid)
+}
+
+func assertBinaryRecordHelperGone(t *testing.T, pid int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			t.Fatalf("record helper %d still running after hook returned", pid)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestBinaryRecordCleansBackgroundChildAfterSuccess(t *testing.T) {
 	f := newReleaseFixture(t)
 	f.write(f.run, `#!/bin/sh
 set -eu
@@ -487,10 +524,7 @@ cat > "$2"
 	if _, err := fmt.Sscanf(f.read(f.ready), "%d", &pid); err != nil || pid <= 0 {
 		t.Fatalf("invalid record child PID: %q (%v)", f.read(f.ready), err)
 	}
-	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
-	if err := syscall.Kill(pid, 0); err != nil {
-		t.Fatalf("record background child is not alive: %v", err)
-	}
+	assertBinaryRecordHelperGone(t, pid)
 	f.assertRecord(f.read(f.records), "success", f.latest, nil)
 	lock, err := f.gate.Store.LockService("tool")
 	if err != nil {

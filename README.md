@@ -393,9 +393,10 @@ each health check must pass. A restart or verification failure rolls back to
 the previous binary and verifies it. If a crash leaves the rollback restart
 without a saved success, `recover` repeats the restart with the same `{op_id}`
 before verifying the unit. Restart wrappers can use that ID to deduplicate
-additional side effects. A supervisor holds the service lock while the hook
-runs. If Shiftgate is interrupted, `status` shows the lock and `follow` and
-`recover` return 75 until the foreground hook exits.
+additional side effects. A supervisor keeps the service lock and enforces the
+command deadline even if Shiftgate is interrupted. While it holds the lock,
+`status` shows the lock and `follow` and `recover` return 75. Record hooks also
+clean up their process group before they return.
 
 Run `hooks.preflight` as a list of argv before staging. The `hooks.gate`
 command runs under the host lock before staging and again before switching.

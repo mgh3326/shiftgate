@@ -24,7 +24,7 @@ func (r *binaryRun) hook(ctx context.Context, p *state.BinaryIntent, phase, name
 		unit = r.bin.Unit.Name
 	}
 	argv := r.binaryArgv(template, p.Candidate, p.OpID, phase, previousTag, "{unit}", unit, "{pid}", strconv.Itoa(pid))
-	cmd, err := r.supervisedBinaryCommand(argv, r.lock.File(), binaryCommandNormal)
+	cmd, err := r.supervisedBinaryCommand(ctx, argv, r.lock.File(), binaryCommandNormal, 0)
 	if err == nil {
 		err = runSupervisedBinaryCommand(ctx, cmd)
 	}

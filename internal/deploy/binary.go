@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -99,14 +100,11 @@ func (r *binaryRun) adopt(ctx context.Context) error {
 
 func (r *binaryRun) version(ctx context.Context, candidate state.BinaryRelease, opID, phase, previousTag string) (string, error) {
 	argv := r.binaryArgv(r.bin.Version, candidate, opID, phase, previousTag)
-	cmd, err := r.supervisedBinaryCommand(argv, r.lock.File(), binaryCommandNormal)
-	if err != nil {
-		return "", fmt.Errorf("version command: %w", err)
-	}
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.WaitDelay = time.Second
 	var out versionOutput
 	cmd.Stdout = &out
-	if err := runSupervisedBinaryCommand(ctx, cmd); err != nil {
+	if err := cmd.Run(); err != nil {
 		return "", fmt.Errorf("version command: %w", err)
 	}
 	if out.truncated {
