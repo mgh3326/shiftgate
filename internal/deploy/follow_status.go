@@ -5,14 +5,12 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
 
+	"github.com/mgh3326/shiftgate/internal/config"
 	"github.com/mgh3326/shiftgate/internal/state"
 )
-
-var githubSourceRE = regexp.MustCompile(`^https://github\.com/([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)/([A-Za-z0-9._-]+)$`)
 
 // followStatus returns an empty reason only after every required status passed.
 func (g *Gate) followStatus(ctx context.Context, ss *session, digest string, releaseHold bool) (string, error) {
@@ -38,13 +36,12 @@ func (g *Gate) followStatus(ctx context.Context, ss *session, digest string, rel
 	reason := "no_revision"
 	if revisionRE.MatchString(info.Revision) {
 		reason = "no_source"
-		if source := githubSourceRE.FindStringSubmatch(info.Source); source != nil {
-			repo := strings.TrimSuffix(source[2], ".git")
-			if repo != "" && repo != "." && repo != ".." {
-				reason = "source_mismatch"
-				if strings.EqualFold(source[1]+"/"+repo, svc.Follow.GitHub) {
-					reason = g.githubStatus(ctx, svc.Follow.GitHub, info.Revision, svc.Follow.RequireStatus)
-				}
+		source, github := strings.CutPrefix(info.Source, "https://github.com/")
+		repo := strings.TrimSuffix(source, ".git")
+		if github && config.ValidGitHubRepo(repo) {
+			reason = "source_mismatch"
+			if strings.EqualFold(repo, svc.Follow.GitHub) {
+				reason = g.githubStatus(ctx, svc.Follow.GitHub, info.Revision, svc.Follow.RequireStatus)
 			}
 		}
 	}

@@ -387,7 +387,7 @@ const MaxKeepDigests = 50
 // DefaultPullWarnShare warns when more than 80% of image layers are new.
 const DefaultPullWarnShare = 0.8
 
-var followGitHubRE = regexp.MustCompile(`^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$`)
+var followGitHubRE = regexp.MustCompile(`^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/[A-Za-z0-9._-]+$`)
 
 var followContextRE = regexp.MustCompile(`^[A-Za-z0-9._/ -]{1,100}$`)
 
@@ -531,11 +531,10 @@ func (f *File) validate() error {
 			if s.Static() {
 				bad("%s: a static upstream cannot set follow", where)
 			}
-			if !followGitHubRE.MatchString(follow.GitHub) {
-				bad("%s: follow.github must be an owner/repo matching %s", where, followGitHubRE)
+			if !ValidGitHubRepo(follow.GitHub) {
+				bad("%s: follow.github must be a valid GitHub owner/repo", where)
 			}
-			if slices.ContainsFunc(s.RunArgs, isPlatformFlag) ||
-				(s.PreDeploy != nil && slices.ContainsFunc(s.PreDeploy.Args, isPlatformFlag)) {
+			if slices.ContainsFunc(s.RunArgs, isPlatformFlag) {
 				bad("%s: follow.require_status cannot be combined with --platform: the status check inspects the host's variant", where)
 			}
 			if len(follow.RequireStatus) == 0 {
@@ -642,6 +641,12 @@ func (f *File) validate() error {
 		return errors.Join(append([]error{errConfig}, errs...)...)
 	}
 	return nil
+}
+
+// ValidGitHubRepo reports whether slug is a GitHub owner/repository name.
+func ValidGitHubRepo(slug string) bool {
+	_, repo, _ := strings.Cut(slug, "/")
+	return repo != "." && repo != ".." && followGitHubRE.MatchString(slug)
 }
 
 func isPlatformFlag(arg string) bool {

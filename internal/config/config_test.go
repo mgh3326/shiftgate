@@ -233,3 +233,14 @@ func TestFollowConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestFollowAllowsPreDeployPlatformApplicationArgs(t *testing.T) {
+	for _, args := range []string{"[migrate, --platform=x]", "[migrate, --platform, x]"} {
+		t.Run(args, func(t *testing.T) {
+			_, err := config.Parse([]byte(base + "    follow: {github: example/web, require_status: [deploy-ok]}\n    pre_deploy: {args: " + args + "}\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

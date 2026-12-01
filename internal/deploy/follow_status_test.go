@@ -1,6 +1,7 @@
 package deploy_test
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -282,5 +283,53 @@ func TestFollowStatusDoesNotCombinePages(t *testing.T) {
 	checkWaiting(t, h, "status_pending:lint")
 	if requests.Load() != 1 {
 		t.Fatalf("requests = %d, want 1", requests.Load())
+	}
+}
+
+func TestFollowStatusRejectsDockerDefaultPlatform(t *testing.T) {
+	h := newHarness(t)
+	reg := withRegistry(t, h)
+	requests := followWithStatuses(t, h, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, passedStatuses)
+	})
+	h.docker.imageInfo[digest(1)] = docker.ImageInfo{Revision: revision1, Source: followSource}
+	reg.push("main", digest(1))
+	t.Setenv("DOCKER_DEFAULT_PLATFORM", "linux/arm64")
+	r, err := follow(t, h)
+	const message = "follow.require_status needs DOCKER_DEFAULT_PLATFORM unset: inspection and docker run must select the same image"
+	if deploy.ExitCode(err) != 78 || err.Error() != message || r != nil ||
+		len(h.docker.callsWith("pull")) != 0 || requests.Load() != 0 {
+		t.Fatalf("override: result=%+v err=%v pulls=%v requests=%d", r, err, h.docker.callsWith("pull"), requests.Load())
+	}
+	t.Setenv("DOCKER_DEFAULT_PLATFORM", "")
+	if r, err := follow(t, h); err != nil || r.Action != deploy.FollowDeployed || requests.Load() != 1 {
+		t.Fatalf("default platform: result=%+v err=%v requests=%d", r, err, requests.Load())
+	}
+}
+
+func TestExplicitDeployPreservesOtherFollowGate(t *testing.T) {
+	h := newHarness(t)
+	reg := withRegistry(t, h)
+	requests := followWithStatuses(t, h, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"statuses":[]}`)
+	})
+	h.docker.imageInfo[digest(1)] = docker.ImageInfo{Revision: revision1, Source: followSource}
+	reg.push("main", digest(1))
+	checkWaiting(t, h, "status_pending:deploy-ok")
+	gate := *h.state().Gate
+	if _, err := h.gate.Deploy(context.Background(), "web", digest(2)); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.state().Gate; got == nil || *got != gate {
+		t.Fatalf("deploy of another digest: gate = %+v, want %+v", got, gate)
+	}
+	if result, err := follow(t, h); err != nil || result.Action != deploy.FollowWaiting || requests.Load() != 1 {
+		t.Fatalf("cached follow: result=%+v err=%v requests=%d", result, err, requests.Load())
+	}
+	if _, err := h.gate.Deploy(context.Background(), "web", digest(1)); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.state().Gate; got != nil {
+		t.Fatalf("deploy of waiting digest: gate = %+v, want nil", got)
 	}
 }

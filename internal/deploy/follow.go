@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"os"
 
 	"github.com/mgh3326/shiftgate/internal/registry"
 	"github.com/mgh3326/shiftgate/internal/state"
@@ -47,6 +48,9 @@ func (g *Gate) Follow(ctx context.Context, name, tag string) (*FollowResult, err
 	}
 	if !registry.ValidTag(tag) {
 		return nil, fail(CodeUsage, "--tag %q is not a valid image tag", tag)
+	}
+	if svc.Follow != nil && os.Getenv("DOCKER_DEFAULT_PLATFORM") != "" {
+		return nil, fail(CodeConfig, "follow.require_status needs DOCKER_DEFAULT_PLATFORM unset: inspection and docker run must select the same image")
 	}
 	if g.Registry == nil {
 		return nil, fail(CodeFailed, "follow: no registry client configured")

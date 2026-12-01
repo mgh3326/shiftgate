@@ -59,8 +59,9 @@ func TestCLIFollowRepositoryAndPlatformValidation(t *testing.T) {
 		{"invalid repo", "    follow: {github: https://github.com/example/web, require_status: [deploy-ok]}", "follow.github"},
 		{"run_args separate", follow + "    run_args: [--platform, linux/arm64]", platformError},
 		{"run_args equals", follow + "    run_args: [--platform=linux/arm64]", platformError},
-		{"pre_deploy separate", follow + "    pre_deploy: {args: [--platform, linux/arm64]}", platformError},
-		{"pre_deploy equals", follow + "    pre_deploy: {args: [--platform=linux/arm64]}", platformError},
+		{"dot segment", "    follow: {github: example/.., require_status: [deploy-ok]}", "follow.github"},
+		{"dot repository", "    follow: {github: example/., require_status: [deploy-ok]}", "follow.github"},
+		{"invalid owner", "    follow: {github: -example/web, require_status: [deploy-ok]}", "follow.github"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "services.yaml")

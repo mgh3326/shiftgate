@@ -177,9 +177,11 @@ services:
 `run_args` may not set flags that shiftgate manages: `--name`, `--label`,
 `--network`, `-p`, `--env-file`, `-e`, `--restart`, `-d`, `--rm`,
 `--privileged`, `--entrypoint`, `--cap-add`, `--log-driver`, `--log-opt` and
-similar. With `follow.require_status` enabled, `run_args` and
-`pre_deploy.args` also refuse `--platform` because the status check
-inspects the host's variant.
+similar. With `follow.require_status` enabled, `run_args` also refuses
+`--platform` and the `shiftgate follow` process requires
+`DOCKER_DEFAULT_PLATFORM` to be unset or empty. Inspection and both Docker
+runs use the host's variant. `pre_deploy.args` supplies application arguments
+after the image name.
 
 ## Deploy records
 
@@ -326,7 +328,8 @@ A mismatch returns `waiting (source_mismatch)` without a GitHub request.
 Shiftgate requests statuses from the configured repository. Every listed
 commit status context must report `success` in the same response before
 deployment. Shiftgate requests GitHub's maximum page size of 100. A required
-context absent from that response keeps the digest waiting.
+context absent from that response keeps the digest waiting, including when it
+appears on a later page.
 Missing labels, pending or failed statuses, and GitHub read errors produce
 `waiting` with exit 0. Shiftgate stores the waiting result in `state.json`
 and reuses it for that digest until `recheck` elapses. A new digest gets a

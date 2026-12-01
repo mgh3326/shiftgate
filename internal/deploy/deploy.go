@@ -592,7 +592,7 @@ func (g *Gate) commit(ctx context.Context, ss *session) (*Result, error) {
 	cur.LastSwapAt = g.now()
 	cur.LastOp, cur.LastOpID, cur.LastResult, cur.LastError = op.Op, op.OpID, "ok", ""
 	cur.LastPullReport = op.PullReport
-	if op.Op == "deploy" {
+	if op.Op == "deploy" && cur.Gate != nil && cur.Gate.Digest == to.Digest {
 		cur.Gate = nil
 	}
 	switch {
