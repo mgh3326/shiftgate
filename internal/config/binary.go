@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -117,11 +118,8 @@ func (b *Binary) validate(bad func(string, ...any)) {
 			bad("%s: require_status context %q must match %s", where, name, followContextRE)
 		}
 	}
-	if !filepath.IsAbs(b.Layout.File) || strings.HasSuffix(b.Layout.File, string(filepath.Separator)) {
-		bad("%s: layout.file must be an absolute file path", where)
-	}
-	if slices.Contains(strings.Split(b.Layout.File, string(filepath.Separator)), "..") {
-		bad("%s: layout.file must not contain ..", where)
+	if err := ValidateBinaryFile(b.Layout.File); err != nil {
+		bad("%s: %v", where, err)
 	}
 	if len(b.Version) == 0 || !filepath.IsAbs(strings.ReplaceAll(b.Version[0], "{candidate}", "/candidate")) {
 		bad("%s: version must start with an absolute path or {candidate}", where)
@@ -150,10 +148,47 @@ func validateBinaryPaths(binaries []*Binary, bad func(string, ...any)) {
 	}
 }
 
+// ValidateBinaryFile checks the canonical file layout and its parent chain.
+func ValidateBinaryFile(path string) error {
+	if !filepath.IsAbs(path) || path == string(filepath.Separator) {
+		return fmt.Errorf("layout.file must be an absolute file path")
+	}
+	if slices.Contains(strings.Split(path, string(filepath.Separator)), "..") {
+		return fmt.Errorf("layout.file must not contain ..")
+	}
+	if filepath.Clean(path) != path {
+		return fmt.Errorf("layout.file must be clean: %q", path)
+	}
+	if len(filepath.Base(path)) > 200 {
+		return fmt.Errorf("layout.file basename exceeds 200 bytes")
+	}
+	dir := filepath.Dir(path)
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return fmt.Errorf("layout.file parent: %w", err)
+	}
+	if resolved != dir {
+		return fmt.Errorf("layout.file parent contains a symlink: %q", dir)
+	}
+	return nil
+}
+
+func BinaryWorkPrefix(path string) string {
+	sum := sha256.Sum256([]byte(filepath.Base(path)))
+	return fmt.Sprintf(".%x.", sum[:4])
+}
+
+var keptSuffixRE = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{8}$`)
+var workSuffixRE = regexp.MustCompile(`^[0-9a-f]{8}\.bak$`)
+
 func binarySidecarOf(path, installed string) bool {
 	if path == installed+".new" {
 		return true
 	}
-	tag, ok := strings.CutPrefix(path, installed+".prev-")
-	return ok && ValidReleaseTag(tag)
+	if suffix, ok := strings.CutPrefix(path, installed+".prev-"); ok && keptSuffixRE.MatchString(suffix) {
+		return true
+	}
+	prefix := filepath.Join(filepath.Dir(installed), BinaryWorkPrefix(installed))
+	suffix, ok := strings.CutPrefix(path, prefix)
+	return ok && workSuffixRE.MatchString(suffix)
 }

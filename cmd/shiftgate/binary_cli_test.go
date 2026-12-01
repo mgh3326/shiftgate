@@ -14,9 +14,17 @@ import (
 
 func binaryCLI(t *testing.T, entry string) cli {
 	t.Helper()
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(dir, "services.yaml")
-	content := fmt.Sprintf("state_dir: %q\n%s", filepath.Join(dir, "state"), entry)
+	stateDir := filepath.Join(dir, "state")
+	if err := os.Mkdir(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	entry = strings.ReplaceAll(entry, "/unused", dir)
+	content := fmt.Sprintf("state_dir: %q\n%s", stateDir, entry)
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -107,9 +115,9 @@ func TestCLIContainerManualHoldOutput(t *testing.T) {
 func TestCLIBinaryRejectsOverlappingFiles(t *testing.T) {
 	second := binaryEntry[strings.Index(binaryEntry, "  - name:"):]
 	second = strings.Replace(second, "name: tool", "name: other", 1)
-	for _, suffix := range []string{"", ".new", ".prev-v1.0.0"} {
-		t.Run("tool"+suffix, func(t *testing.T) {
-			entry := binaryEntry + strings.Replace(second, "/unused/tool", "/unused/./tool"+suffix, 1)
+	for _, suffix := range []string{"tool", "tool.new", "tool.prev-v1.0.0-01234567", config.BinaryWorkPrefix("tool") + "01234567.bak"} {
+		t.Run(suffix, func(t *testing.T) {
+			entry := binaryEntry + strings.Replace(second, "/unused/tool", "/unused/"+suffix, 1)
 			code, out := binaryCLI(t, entry).run("status", "--json")
 			if code != 78 || !strings.Contains(out, "overlapping binary paths") {
 				t.Fatalf("overlapping config = %d, %q, want exit 78", code, out)
@@ -134,5 +142,44 @@ func TestCLIBinaryRejectsParentTraversalInLayout(t *testing.T) {
 	code, out := binaryCLI(t, cfg).run("status", "--json")
 	if code != 78 || !strings.Contains(out, "layout.file must not contain ..") {
 		t.Fatalf("ambiguous config = %d, %q, want exit 78", code, out)
+	}
+}
+
+func TestCLIBinaryRequiresProvisionedStateDirectory(t *testing.T) {
+	c := binaryCLI(t, binaryEntry)
+	missing := filepath.Join(filepath.Dir(c.config), "state")
+	if err := os.Remove(missing); err != nil {
+		t.Fatal(err)
+	}
+	code, out := c.run("status", "--json")
+	if code != 78 || !strings.Contains(out, "state_dir must be provisioned") {
+		t.Fatalf("missing state_dir = %d, %q, want exit 78", code, out)
+	}
+	if _, err := os.Lstat(missing); !os.IsNotExist(err) {
+		t.Fatalf("CLI created missing state_dir: %v", err)
+	}
+}
+
+func TestCLIBinaryRequiresCanonicalInstallPath(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(dir, "alias")
+	if err := os.Symlink(dir, alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ path, reason string }{
+		{"tool", "absolute file path"},
+		{dir + "/./tool", "must be clean"},
+		{alias + "/tool", "parent contains a symlink"},
+		{filepath.Join(dir, strings.Repeat("x", 226)), "basename exceeds 200 bytes"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			entry := strings.Replace(binaryEntry, "/unused/tool", fmt.Sprintf("%q", tc.path), 1)
+			if code, out := binaryCLI(t, entry).run("status", "--json"); code != 78 || !strings.Contains(out, tc.reason) {
+				t.Fatalf("layout %q = %d, %q, want exit 78 and %q", tc.path, code, out, tc.reason)
+			}
+		})
 	}
 }

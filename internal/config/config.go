@@ -641,6 +641,14 @@ func (f *File) validate() error {
 		names[bin.Name] = true
 		bin.validate(bad)
 	}
+	if len(f.Binaries) != 0 && filepath.IsAbs(f.StateDir) {
+		info, err := os.Stat(f.StateDir)
+		if err != nil {
+			bad("state_dir must be provisioned for binaries: %v", err)
+		} else if !info.IsDir() {
+			bad("state_dir must be a directory for binaries: %s", f.StateDir)
+		}
+	}
 	validateBinaryPaths(f.Binaries, bad)
 	for b, svc := range binds {
 		host, port, _ := net.SplitHostPort(b)

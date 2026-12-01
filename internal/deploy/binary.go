@@ -37,6 +37,7 @@ type binaryRun struct {
 	bin  *config.Binary
 	cur  *state.BinaryState
 	path string
+	root *os.Root
 }
 
 func (g *Gate) beginBinary(name string) (*binaryRun, *state.Lock, error) {
@@ -55,7 +56,7 @@ func (g *Gate) beginBinary(name string) (*binaryRun, *state.Lock, error) {
 		_ = lock.Unlock()
 		return nil, nil, fail(CodeFailed, "%v", err)
 	}
-	return &binaryRun{Gate: g, bin: bin, cur: cur}, lock, nil
+	return &binaryRun{Gate: g, bin: bin, cur: cur, path: bin.Layout.File}, lock, nil
 }
 
 func (r *binaryRun) save() error { return r.Store.SaveBinary(r.bin.Name, r.cur) }
@@ -169,10 +170,6 @@ func (g *Gate) runBinary(ctx context.Context, name, op, tag string) (*BinaryResu
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.bin.Timeout.D())
 	defer cancel()
-	r.path, err = resolveBinaryPath(r.bin.Layout.File)
-	if err != nil {
-		return nil, err
-	}
 	if err := r.adopt(ctx); err != nil {
 		return nil, err
 	}
@@ -196,7 +193,7 @@ func (g *Gate) runBinary(ctx context.Context, name, op, tag string) (*BinaryResu
 			}
 			if !newerRelease(tag, r.cur.InstalledTag) {
 				if err := verifyInstalledBinary(r.path, r.cur.InstalledSHA256); err != nil {
-					return nil, fail(CodeFailed, "%s: installed file differs from state: %v", name, err)
+					return nil, fail(CodeFailed, "%s: drift: %v", name, err)
 				}
 				return r.result(FollowUpToDate, tag, ""), nil
 			}
@@ -226,7 +223,7 @@ func (g *Gate) runBinary(ctx context.Context, name, op, tag string) (*BinaryResu
 	path := r.path
 	p := &state.BinaryIntent{OpID: state.NewOpID(), Op: op, Tag: candidate.Tag, Candidate: candidate, InstallPath: path}
 	if prev := r.cur.Installed(path); prev != nil {
-		prev.Path += ".prev-" + prev.Tag
+		prev.Path = keptBinaryPath(path, prev.Tag, prev.SHA256)
 		p.Previous = prev
 	}
 	if op != "rollback" {
@@ -258,6 +255,10 @@ func (r *binaryRun) checkVersion(ctx context.Context, p *state.BinaryIntent, pat
 
 func (r *binaryRun) install(ctx context.Context, p *state.BinaryIntent) (*BinaryResult, error) {
 	f := binaryFiles{path: p.InstallPath}
+	if err := r.openInstallDir(); err != nil {
+		return nil, r.finishFailure(ctx, p, "stage_failed", "7", "staging", err)
+	}
+	defer r.root.Close()
 	p.Phase = state.BinaryStaging
 	if err := r.saveIntent(p); err != nil {
 		return nil, err
@@ -278,7 +279,10 @@ func (r *binaryRun) install(ctx context.Context, p *state.BinaryIntent) (*Binary
 		return nil, err
 	}
 	r.checkpoint(checkpointStarting)
-	switched, err := f.activate(ctx, p.Candidate.SHA256, stageWorkPath(p, "forward"))
+	if err := r.checkInstallDir(); err != nil {
+		return nil, r.finishFailure(ctx, p, "start_failed", "8", "switch", err)
+	}
+	switched, err := r.activate(ctx, f, p.Candidate.SHA256, p)
 	if err != nil && !switched {
 		return nil, r.finishFailure(ctx, p, "start_failed", "8", "switch", err)
 	}
@@ -294,12 +298,9 @@ func (r *binaryRun) install(ctx context.Context, p *state.BinaryIntent) (*Binary
 		}
 		return nil, r.restore(ctx, p, err)
 	}
-	if p.Previous != nil {
-		r.cur.Kept = slices.DeleteFunc(r.cur.Kept, func(kept state.BinaryRelease) bool { return kept.Tag == p.Previous.Tag })
-		r.cur.Kept = append([]state.BinaryRelease{*p.Previous}, r.cur.Kept...)
-		if p.Op == "rollback" {
-			r.cur.Hold = &state.BinaryHold{Tag: p.Previous.Tag, Reason: "rolled_back", At: r.now()}
-		}
+	r.rememberBackup(p)
+	if p.Previous != nil && p.Op == "rollback" {
+		r.cur.Hold = &state.BinaryHold{Tag: p.Previous.Tag, Reason: "rolled_back", At: r.now()}
 	}
 	r.cur.Install(p.Candidate)
 	r.cur.Gate = nil
@@ -327,54 +328,67 @@ func (r *binaryRun) stage(ctx context.Context, files binaryFiles, p *state.Binar
 	if actual != previousSum {
 		return errors.New("installed file does not match state")
 	}
-	if p.Previous != nil {
-		if p.Tag == p.Previous.Tag && p.Candidate.SHA256 != previousSum {
-			return errors.New("release bytes changed for the installed tag; cannot retain both builds")
-		}
-		if err := files.keep(ctx, p.Previous.Path, previousSum, backupWorkPath(p)); err != nil {
-			return err
-		}
+	if p.Op == "rollback" && !ownedBinaryFile(p.Candidate.Path, p.Candidate.Inode) {
+		return fmt.Errorf("%w: %s", errForeignBinaryFile, p.Candidate.Path)
 	}
-	return r.ensureStaged(ctx, files, p, p.Candidate, "forward")
-}
-
-// ensureStaged uses a private inode named by the durable operation ID.
-// The public .new path is published without replacement and can be reused
-// only while it is still linked to that inode.
-func (r *binaryRun) ensureStaged(ctx context.Context, files binaryFiles, p *state.BinaryIntent, target state.BinaryRelease, direction string) error {
-	if ok, err := files.matches(ctx, files.path, target.SHA256); err != nil || ok {
+	if _, err := os.Lstat(files.path + ".new"); err == nil {
+		return fmt.Errorf("%w: %s.new", errForeignBinaryFile, files.path)
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	work := stageWorkPath(p, direction)
+	if p.Previous != nil {
+		if err := r.keepBinary(ctx, files, p); err != nil {
+			return err
+		}
+	}
+	return r.ensureStaged(ctx, files, p, p.Candidate)
+}
+
+func (r *binaryRun) ensureStaged(ctx context.Context, files binaryFiles, p *state.BinaryIntent, target state.BinaryRelease) error {
 	staged := files.path + ".new"
-	if _, err := os.Lstat(staged); err == nil {
-		owned, err := sameBinaryInode(staged, work)
-		if err != nil {
-			return err
+	if info, err := os.Lstat(staged); err == nil {
+		if p.Staged == nil || !matchesInode(info, p.Staged.Inode) {
+			return fmt.Errorf("%w: %s", errForeignBinaryFile, staged)
 		}
-		if !p.CreatedTarget || !owned {
-			return fmt.Errorf("staging path %s already exists", staged)
+		if p.StagedComplete {
+			if ok, err := files.matchesCopy(ctx, target.Path, staged, target.SHA256); err != nil || ok {
+				return err
+			}
 		}
-		if ok, err := files.matchesCopy(ctx, target.Path, staged, target.SHA256); err != nil || ok {
-			return err
-		}
-		if err := removeSyncedFile(staged); err != nil {
+		if err := r.removeOwnedWork(p.Staged); err != nil {
 			return err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := removeSyncedFile(work); err != nil {
+	if ok, err := files.matches(ctx, files.path, target.SHA256); err != nil || ok {
 		return err
 	}
-	if !p.CreatedTarget {
-		p.CreatedTarget = true
-		if err := r.saveIntent(p); err != nil {
-			p.CreatedTarget = false
-			return err
-		}
+	dst, err := r.createBinaryWork(p, staged, true)
+	if err != nil {
+		return err
 	}
-	return files.stage(ctx, target.Path, target.SHA256, work)
+	defer dst.Close()
+	if err := files.copy(ctx, target.Path, dst, target.SHA256); err != nil {
+		return err
+	}
+	if err := dst.Close(); err != nil {
+		return err
+	}
+	if err := syncBinaryDir(staged); err != nil {
+		return err
+	}
+	p.StagedComplete = true
+	return r.saveIntent(p)
+}
+
+func (r *binaryRun) rememberBackup(p *state.BinaryIntent) {
+	prev := p.Previous
+	if prev == nil || !ownedBinaryFile(prev.Path, prev.Inode) {
+		return
+	}
+	r.cur.Kept = slices.DeleteFunc(r.cur.Kept, func(kept state.BinaryRelease) bool { return kept.Path == prev.Path })
+	r.cur.Kept = append([]state.BinaryRelease{*prev}, r.cur.Kept...)
 }
 
 func (r *binaryRun) prune(ctx context.Context) {
@@ -391,7 +405,8 @@ func (r *binaryRun) prune(ctx context.Context) {
 	remaining := make([]state.BinaryRelease, 0, len(r.cur.Kept))
 	keptCount := 0
 	for _, kept := range r.cur.Kept {
-		if kept.Tag != r.cur.InstalledTag && keptCount < *r.bin.Keep {
+		isInstalled := kept.Tag == r.cur.InstalledTag && kept.SHA256 == r.cur.InstalledSHA256
+		if !isInstalled && keptCount < *r.bin.Keep {
 			keptCount++
 			remaining = append(remaining, kept)
 			continue
@@ -408,7 +423,11 @@ func (r *binaryRun) prune(ctx context.Context) {
 			}
 		}
 		if err == nil {
-			err = removeSyncedFile(kept.Path)
+			if ownedBinaryFile(kept.Path, kept.Inode) {
+				err = removeSyncedFile(kept.Path)
+			} else {
+				err = fmt.Errorf("%w: %s", errForeignBinaryFile, kept.Path)
+			}
 		}
 		if err != nil {
 			r.logf("%s: prune %s: %v", r.bin.Name, kept.Path, err)
@@ -451,6 +470,10 @@ func (r *binaryRun) prepareRecord(p *state.BinaryIntent, outcome, reason, step, 
 			record.DeployedRef = filepath.Base(p.Candidate.Path) + "@sha256:" + p.Candidate.SHA256
 		}
 		record.PreviousRef = releaseRef(p.Previous)
+		if record.PreviousRef == nil && p.Previous != nil {
+			ref := "local:" + filepath.Base(p.Previous.Path) + "@sha256:" + p.Previous.SHA256
+			record.PreviousRef = &ref
+		}
 		if outcome == "failure" {
 			record.FailedStep, record.FailedStepName = &step, &stepName
 		}
@@ -480,8 +503,10 @@ func (r *binaryRun) removeDownload(p *state.BinaryIntent) {
 }
 
 func (r *binaryRun) finish(ctx context.Context, p *state.BinaryIntent) error {
-	if err := cleanupBinaryWork(p); err != nil {
-		return r.recoveryError("remove operation files: %v", err)
+	for _, work := range []*state.BinaryWork{p.Staged, p.BackupWork} {
+		if err := r.removeOwnedWork(work); err != nil {
+			return r.recoveryError("remove operation files: %v", err)
+		}
 	}
 	r.removeDownload(p)
 	if !p.RecordHandled {

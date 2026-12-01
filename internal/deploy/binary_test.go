@@ -40,7 +40,13 @@ type releaseFixture struct {
 
 func newReleaseFixture(t *testing.T) *releaseFixture {
 	t.Helper()
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "state"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	f := &releaseFixture{
 		t: t, path: filepath.Join(dir, "tool"), records: filepath.Join(dir, "sent"),
 		ready: filepath.Join(dir, "record-ready"), run: filepath.Join(dir, "record"),
@@ -130,6 +136,14 @@ func (f *releaseFixture) write(path, content string, mode os.FileMode) {
 	}
 }
 
+func (f *releaseFixture) keptPath(tag string) string {
+	return keptBinaryPath(f.path, tag, testSum(f.assets[tag]))
+}
+
+func (f *releaseFixture) previousRef(tag string) string {
+	return "local:" + filepath.Base(f.keptPath(tag)) + "@sha256:" + testSum(f.assets[tag])
+}
+
 func (f *releaseFixture) old() {
 	f.t.Helper()
 	f.write(f.path, f.assets["v1.0.0"], 0o751)
@@ -203,7 +217,7 @@ func TestBinaryAdoptAndFollow(t *testing.T) {
 	}
 	f.follow(0, FollowDeployed, "")
 	f.assertInstalled("v1.1.0")
-	backup := f.path + ".prev-v1.0.0"
+	backup := f.keptPath("v1.0.0")
 	if f.read(backup) != f.assets["v1.0.0"] {
 		t.Fatal("kept file differs from the original")
 	}
@@ -224,7 +238,7 @@ func TestBinaryAdoptAndFollow(t *testing.T) {
 	if len(lines) != 1 {
 		t.Fatalf("expected one record, got %q", lines)
 	}
-	f.assertRecord(lines[0], "success", "v1.1.0", nil)
+	f.assertRecord(lines[0], "success", "v1.1.0", f.previousRef("v1.0.0"))
 	if f.api.Load() != 1 || f.sum.Load() != 1 || f.dl.Load() != 1 {
 		t.Fatalf("expected one status, checksum and asset request, got %d %d %d", f.api.Load(), f.sum.Load(), f.dl.Load())
 	}
@@ -287,7 +301,7 @@ func TestBinaryFailures(t *testing.T) {
 	for _, tc := range []struct{ name, hold, step string }{
 		{name: "checksum", step: "3"},
 		{name: "version", hold: "bad_version", step: "4"},
-		{name: "stage", hold: "stage_failed", step: "7"},
+		{name: "stage", step: "7"},
 		{name: "final_version", hold: "start_failed", step: "8"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -306,22 +320,22 @@ func TestBinaryFailures(t *testing.T) {
 			f.follow(1, "", "")
 			f.assertInstalled("v1.0.0")
 			s := f.state()
-			if tc.hold == "" {
-				if s.Hold != nil {
-					t.Fatalf("unexpected hold: %+v", s.Hold)
-				}
+			if tc.hold == "" && s.Hold != nil {
+				t.Fatalf("unexpected hold: %+v", s.Hold)
+			}
+			if tc.name == "checksum" {
 				if _, err := os.Stat(f.records); !os.IsNotExist(err) {
 					t.Fatalf("step 3 must not record: %v", err)
 				}
 			} else {
-				if s.Hold == nil || s.Hold.Tag != f.latest || s.Hold.Reason != tc.hold {
+				if tc.hold != "" && (s.Hold == nil || s.Hold.Tag != f.latest || s.Hold.Reason != tc.hold) {
 					t.Fatalf("hold = %+v, want %s", s.Hold, tc.hold)
 				}
 				lines := f.recordLines()
 				if len(lines) != 1 {
 					t.Fatalf("want one failure record, got %q", lines)
 				}
-				f.assertRecord(lines[0], "failure", f.latest, nil)
+				f.assertRecord(lines[0], "failure", f.latest, f.previousRef("v1.0.0"))
 				if !strings.Contains(lines[0], `"failed_step":"`+tc.step+`"`) {
 					t.Fatalf("wrong failure step: %s", lines[0])
 				}
@@ -474,7 +488,7 @@ func TestBinaryExplicitDeployAndRollback(t *testing.T) {
 		f.requests.Load() != before || len(s.Kept) != 1 || s.Kept[0].Tag != "v1.0.0" {
 		t.Fatalf("unexpected rollback state or requests: %+v, %d", s, f.requests.Load()-before)
 	}
-	if _, err := os.Stat(f.path + ".prev-v1.1.0"); !os.IsNotExist(err) {
+	if _, err := os.Stat(f.keptPath("v1.1.0")); !os.IsNotExist(err) {
 		t.Fatalf("now-active backup was not pruned: %v", err)
 	}
 	f.assertRecord(f.recordLines()[2], "success", "v1.1.0", "tool_v1.0.0@sha256:"+testSum(f.assets["v1.0.0"]))
@@ -520,7 +534,7 @@ func TestBinaryPrunesOldestKeptCopy(t *testing.T) {
 	if s := f.state(); len(s.Kept) != 1 || s.Kept[0].Tag != "v1.1.0" || f.read(s.Kept[0].Path) != f.assets["v1.1.0"] {
 		t.Fatalf("wrong kept files: %+v", s.Kept)
 	}
-	if _, err := os.Stat(f.path + ".prev-v1.0.0"); !os.IsNotExist(err) {
+	if _, err := os.Stat(f.keptPath("v1.0.0")); !os.IsNotExist(err) {
 		t.Fatalf("oldest kept file still exists: %v", err)
 	}
 }
@@ -571,7 +585,7 @@ func TestBinaryRollbackToAdoptedFile(t *testing.T) {
 	if err := json.Unmarshal([]byte(f.recordLines()[1]), &record); err != nil {
 		t.Fatal(err)
 	}
-	if record.DeployedRef != "tool.prev-v1.0.0@sha256:"+testSum(f.assets["v1.0.0"]) || record.HeadSHA != nil {
+	if record.DeployedRef != filepath.Base(f.keptPath("v1.0.0"))+"@sha256:"+testSum(f.assets["v1.0.0"]) || record.HeadSHA != nil {
 		t.Fatalf("wrong adopted rollback record: %+v", record)
 	}
 	f.follow(0, FollowHeld, "rolled_back")
@@ -584,10 +598,10 @@ func TestBinaryUndoFailureLeavesRecoverableIntent(t *testing.T) {
 	f := newReleaseFixture(t)
 	f.old()
 	f.release(f.latest, "#!/bin/sh\ncase \"$0\" in */tool) exit 5;; esac\necho v1.1.0\n")
-	backup := f.path + ".prev-v1.0.0"
+	backup := f.keptPath("v1.0.0")
 	f.gate.binaryCheckpoint = func(point binaryCheckpoint) {
 		if point == checkpointSwitched {
-			if err := os.Remove(backup); err != nil {
+			if err := os.Rename(backup, backup+".moved"); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -599,12 +613,14 @@ func TestBinaryUndoFailureLeavesRecoverableIntent(t *testing.T) {
 		t.Fatalf("failed restore lost recovery state: %+v", s)
 	}
 	line := f.recordLines()[0]
-	f.assertRecord(line, "failure", f.latest, nil)
+	f.assertRecord(line, "failure", f.latest, f.previousRef("v1.0.0"))
 	if !strings.Contains(line, `"failed_step":"rollback_restore"`) {
 		t.Fatalf("wrong rollback failure: %s", line)
 	}
 	f.follow(3, "", "")
-	f.write(backup, f.assets["v1.0.0"], 0o751)
+	if err := os.Rename(backup+".moved", backup); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := f.gate.RecoverBinary(t.Context(), "tool"); ExitCode(err) != 1 {
 		t.Fatalf("recover after repair = %v, want exit 1", err)
 	}
@@ -617,11 +633,10 @@ func TestBinaryUndoFailureLeavesRecoverableIntent(t *testing.T) {
 func TestBinaryStagePreservesOccupiedBackup(t *testing.T) {
 	f := newReleaseFixture(t)
 	f.old()
-	path := f.path + ".prev-v1.0.0"
+	path := f.keptPath("v1.0.0")
 	f.write(path, "independent file", 0o700)
-	f.write(f.path+".new", "occupied staging path", 0o700)
 	_, err := f.gate.FollowBinary(t.Context(), "tool")
-	if ExitCode(err) != 1 || f.read(path) != "independent file" {
+	if ExitCode(err) != 1 || !strings.Contains(err.Error(), path) || f.state().Hold != nil || f.read(path) != "independent file" {
 		t.Fatalf("follow = %v; occupied backup contains %q", err, f.read(path))
 	}
 	f.assertInstalled("v1.0.0")
@@ -656,19 +671,26 @@ func TestBinaryRecoverRepairsIncompleteStagedMode(t *testing.T) {
 	crashBinaryAt(t, f, checkpointSwitched)
 	s := f.state()
 	s.Pending.Phase, s.Pending.RollbackStep = state.BinaryRollingBack, "restore"
+	s.Pending.RestoreFrom = &s.Pending.Staged.Inode
 	if err := f.gate.Store.SaveBinary("tool", s); err != nil {
 		t.Fatal(err)
 	}
-	work := stageWorkPath(s.Pending, "restore")
-	f.write(work, f.assets["v1.0.0"], 0o600)
-	if err := os.Link(work, f.path+".new"); err != nil {
+	stage := f.path + ".new"
+	f.write(stage, f.assets["v1.0.0"], 0o600)
+	info, err := os.Stat(stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Pending.Staged = &state.BinaryWork{Path: stage, Inode: binaryInode(info)}
+	s.Pending.StagedComplete = false
+	if err := f.gate.Store.SaveBinary("tool", s); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.gate.RecoverBinary(t.Context(), "tool"); ExitCode(err) != 1 {
 		t.Fatalf("recover = %v, want exit 1", err)
 	}
 	f.assertInstalled("v1.0.0")
-	info, err := os.Stat(f.path)
+	info, err = os.Stat(f.path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -714,10 +736,10 @@ func TestBinaryFollowReportsInstalledDrift(t *testing.T) {
 				}
 			}
 			res, err := f.gate.FollowBinary(t.Context(), "tool")
-			if ExitCode(err) != 1 {
+			if ExitCode(err) != 1 || !strings.Contains(err.Error(), "drift") {
 				t.Fatalf("follow with %s = %+v, %v; want exit 1", drift, res, err)
 			}
-			if f.read(path) != saved || f.read(f.path+".prev-v1.0.0") != f.assets["v1.0.0"] ||
+			if f.read(path) != saved || f.read(f.keptPath("v1.0.0")) != f.assets["v1.0.0"] ||
 				f.api.Load() != 1 || f.sum.Load() != 1 || f.dl.Load() != 1 {
 				t.Fatal("drift check modified state, backups, or requested status/downloads")
 			}
@@ -725,42 +747,58 @@ func TestBinaryFollowReportsInstalledDrift(t *testing.T) {
 	}
 }
 
-func TestBinarySameTagDeployPreservesInstalledBuild(t *testing.T) {
+func TestBinarySameTagDeployKeepsBothBuilds(t *testing.T) {
 	f := newReleaseFixture(t)
+	f.path = filepath.Join(filepath.Dir(f.path), strings.Repeat("x", 200))
+	f.gate.Cfg.Binary("tool").Layout.File = f.path
 	f.old()
 	f.latest = "v1.0.0"
 	f.follow(0, FollowUpToDate, "")
 	original := f.assets[f.latest]
+	oldPath := f.keptPath(f.latest)
 	f.release(f.latest, original+"# rebuilt\n")
-	res, err := f.gate.DeployBinary(t.Context(), "tool", f.latest)
-	if ExitCode(err) != 1 || f.read(f.path) != original {
-		t.Fatalf("same-tag replacement = %+v, %v, installed %q", res, err, f.read(f.path))
+	f.gate.binaryCheckpoint = func(point binaryCheckpoint) {
+		if point != checkpointStarting {
+			return
+		}
+		work := filepath.Base(f.state().Pending.BackupWork.Path)
+		if len(work) >= 32 || !strings.HasPrefix(work, config.BinaryWorkPrefix(f.path)) {
+			t.Fatalf("unbounded or incorrectly scoped work name: %q", work)
+		}
 	}
-	if s := f.state(); s.InstalledSHA256 != testSum(original) || s.Pending != nil {
-		t.Fatalf("same-tag replacement changed committed identity: %+v", s)
+	res, err := f.gate.DeployBinary(t.Context(), "tool", f.latest)
+	if err != nil || res.Action != FollowDeployed || f.read(oldPath) != original {
+		t.Fatalf("same-tag deploy = %+v, %v", res, err)
+	}
+	f.assertInstalled(f.latest)
+	f.gate.binaryCheckpoint = nil
+	rebuiltPath := f.keptPath(f.latest)
+	res, err = f.gate.RollbackBinary(t.Context(), "tool")
+	if err != nil || res.Action != FollowDeployed || f.read(f.path) != original || f.read(rebuiltPath) != f.assets[f.latest] {
+		t.Fatalf("same-tag rollback = %+v, %v", res, err)
+	}
+	if oldPath == rebuiltPath {
+		t.Fatal("same tag builds share a rollback path")
 	}
 }
 
 func TestBinaryRecoverPreservesForeignStageAfterCreateRace(t *testing.T) {
 	f := newReleaseFixture(t)
 	f.old()
-	crashBinaryAt(t, f, checkpointStaging)
-	s := f.state()
-	// Reproduce a crash after the creation intent was written, while an
-	// independent writer won the exclusive creation of .new.
-	s.Pending.CreatedTarget = true
-	if err := f.gate.Store.SaveBinary("tool", s); err != nil {
+	crashBinaryAt(t, f, checkpointStarting)
+	// Keep the original inode alive so the replacement cannot accidentally
+	// acquire its inode number from the filesystem.
+	path := f.path + ".new"
+	if err := os.Rename(path, path+".moved"); err != nil {
 		t.Fatal(err)
 	}
-	path := f.path + ".new"
 	f.write(path, "independent file", 0o600)
-	if _, err := f.gate.RecoverBinary(t.Context(), "tool"); ExitCode(err) != 1 {
-		t.Fatalf("recover = %v, want exit 1", err)
+	if _, err := f.gate.RecoverBinary(t.Context(), "tool"); ExitCode(err) != 3 {
+		t.Fatalf("recover = %v, want exit 3", err)
 	}
-	if body, err := os.ReadFile(path); err != nil || string(body) != "independent file" {
-		t.Fatalf("foreign staging file after recovery = %q, %v", body, err)
+	if f.read(path) != "independent file" || f.state().Pending == nil {
+		t.Fatal("recover modified a foreign file or cleared its pending intent")
 	}
-	f.assertInstalled("v1.0.0")
 }
 
 func TestBinaryRecoverRemovesUnpublishedBackupLink(t *testing.T) {
@@ -768,7 +806,7 @@ func TestBinaryRecoverRemovesUnpublishedBackupLink(t *testing.T) {
 	f.old()
 	crashBinaryAt(t, f, checkpointStarting)
 	p := f.state().Pending
-	path := filepath.Join(filepath.Dir(p.Previous.Path), "."+filepath.Base(p.Previous.Path)+"."+p.OpID)
+	path := p.BackupWork.Path
 	// Reproduce the interval after the backup was published but before the
 	// private name was removed by linking the kept inode back to that name.
 	if err := os.Link(p.Previous.Path, path); err != nil {
@@ -782,5 +820,46 @@ func TestBinaryRecoverRemovesUnpublishedBackupLink(t *testing.T) {
 	}
 	if f.read(p.Previous.Path) != f.assets["v1.0.0"] {
 		t.Fatal("published backup was changed by cleanup")
+	}
+}
+
+func TestBinaryRefusesChangedInstallDirectoryBeforeSwitch(t *testing.T) {
+	f := newReleaseFixture(t)
+	dir := filepath.Join(filepath.Dir(f.path), "bin")
+	other, moved := dir+"-other", dir+"-moved"
+	for _, path := range []string{dir, other} {
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.path = filepath.Join(dir, "tool")
+	f.gate.Cfg.Binary("tool").Layout.File = f.path
+	f.old()
+	f.write(filepath.Join(other, "tool"), f.assets["v1.0.0"], 0o751)
+	f.write(filepath.Join(other, "tool.new"), "foreign", 0o600)
+	f.gate.binaryCheckpoint = func(point binaryCheckpoint) {
+		if point == checkpointStarting {
+			if err := os.Rename(dir, moved); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(other, dir); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	_, err := f.gate.FollowBinary(t.Context(), "tool")
+	if ExitCode(err) != 1 || !strings.Contains(err.Error(), "install directory changed during the run") {
+		t.Fatalf("follow after parent replacement = %v, want exit 1 and changed directory error", err)
+	}
+	s := f.state()
+	if s.Pending != nil || s.Hold != nil || s.InstalledTag != "v1.0.0" {
+		t.Fatalf("unexpected state after directory change: %+v", s)
+	}
+	if f.read(f.path) != f.assets["v1.0.0"] || f.read(filepath.Join(moved, "tool")) != f.assets["v1.0.0"] ||
+		f.read(filepath.Join(other, "tool.new")) != "foreign" {
+		t.Fatal("directory drift altered an installed or independent file")
+	}
+	if _, err := os.Lstat(filepath.Join(moved, "tool.new")); !os.IsNotExist(err) {
+		t.Fatalf("operation staging file survived cleanup: %v", err)
 	}
 }

@@ -70,7 +70,7 @@ binaries:
     recheck: 5m
     version: ["{candidate}", "version"]   # must print exactly the tag on its first line
     layout: {file: /home/opc/.local/bin/mergewake}   # replaced in place; the wrapper beside it is never touched
-    keep: 3                               # kept as <path>.prev-<tag>
+    keep: 3                               # kept as <path>.prev-<tag>-<sha8>
     unit: {name: mergewake.service, scope: user}     # scope user|system; ActiveState and MainPID via systemctl show
     restart: ["/usr/bin/systemctl", "--user", "restart", "mergewake"]
     hooks:
@@ -125,7 +125,8 @@ shiftgate does not print hook output, only the hook name and rc.
 **Record.** Each attempt from step 4 on gives the `record` hook of PR #14 one
 deploy-record/v0 with the same 15 keys: `service` = name; `target` = `record.target`;
 `head_sha` = the tag commit (`.sha` of the status call); `deployed_ref` =
-`<asset>@sha256:<sum>`; `previous_ref` = `<previous asset>@sha256:<previous sum>` (M12; both are kept in state with `installed_tag`); `release` =
+`<asset>@sha256:<sum>`; `previous_ref` = `<previous asset>@sha256:<previous sum>`
+or the local reference described in the filesystem contract (M12); `release` =
 the tag; `source` = `shiftgate <op> op <op_id>`; `result`, `failed_step`,
 `failed_step_name` from table 2; `job_id`, `approval_ref` null; `included_prs` `[]`.
 
@@ -157,7 +158,7 @@ Containers and binaries under different `state_dir`s do not share a lock:
 nothing in the mergewake daemon or the hub depends on a container flip.
 
 **Replay.** Every action from step 7 on is idempotent and checked before it is
-taken. The previous binary is kept by **copy** (`<path>.prev-<tag>`, or the old
+taken. The previous binary is kept by **copy** (`<path>.prev-<tag>-<sha8>`, or the old
 symlink target), never moved. A restore writes `<path>.new` from that copy, gives it the SELinux context of
 the final path (as in step 7), renames it over `<path>`, and verifies the final
 path's context. Before any switch or restore, shiftgate compares the installed
@@ -196,6 +197,51 @@ Exit 1 means: **the previous binary is what runs**. Exit 3 means a person must
 look: `shiftgate status <bin>` names the phase and the failed rollback step,
 and `recover` acts on it. This matches the container meaning. Unlike `render`,
 an exit 3 here always leaves an intent for `recover` to act on.
+
+### Filesystem contract
+
+This contract covers the unitless `layout.file` path. The operator provisions
+`state_dir` and controls writes to it and the install directory. Recovery
+requires the layout and its parent chain to stay available for an open intent.
+It returns exit 3 if the configured path differs from the intent or it
+cannot identify the files needed to undo the switch.
+
+- **A — Install path.** Config load requires an absolute, clean path without
+  a `..` component, a symlink in its parent chain, or a basename over 200
+  bytes. Path validation failures return 78. Step 8 checks the parent
+  again before rename. If it changed, shiftgate removes its own staging
+  file, returns exit 1 with `install directory changed during the run`,
+  and sets no hold. The owner controls writes between the check and rename.
+- **B — File names.** Kept copies use `<path>.prev-<tag>-<sha8>` where
+  `sha8` is the first eight hex digits of the file checksum. Work files
+  use `.<base8>.<opid8>.<kind>` in the install directory. `base8` is
+  the first eight hex digits of SHA-256 of the basename. `opid8` is the
+  first eight digits of the operation ID. Private names are under 32 bytes.
+  Binary configs must have distinct paths and avoid other binaries'
+  staging, kept, and private work names.
+- **C — File ownership.** Shiftgate creates staged and work files with
+  `O_EXCL` and journals their names, device, and inode before writing bytes.
+  It uses that identity before reusing or removing an entry. The stage
+  becomes complete after the bytes, mode, owner, context and fsync are
+  finished and `staged_complete` is recorded. Recovery recreates an
+  incomplete stage from the kept copy when restoring. Before a switch,
+  an occupied foreign `.new` or kept path returns exit 1 with the path
+  and sets no hold. Kept files are published with Linux
+  `renameat2(RENAME_NOREPLACE)` or a link and unlink on other platforms.
+  Recovery removes any journaled private work names it still owns.
+- **D — Journal durability.** Configs with binaries require an existing
+  `state_dir`. Shiftgate syncs this directory before saving the journal
+  and syncs the state file and its per-binary directory on atomic
+  publication. Provisioning and durability above `state_dir` belong
+  to the operator.
+- **E — Layout identity.** The intent stores `layout.file`. Recovery
+  checks it before touching files for the operation.
+- **F — Installed drift.** An `up_to_date` response requires the
+  configured executable to match the recorded SHA-256. A missing or
+  changed file returns exit 1 with `drift` and preserves state and backups.
+- **G — Adopted records.** When the previous file was adopted and has no
+  release asset metadata, `previous_ref` is
+  `local:<kept copy basename>@sha256:<sum>`.
 
 ## 6. The merged invariant table
 

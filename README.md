@@ -352,7 +352,9 @@ Use `binaries:` for a unitless executable installed at a single file path.
 `shiftgate follow shiftgate` checks the latest published GitHub release, its
 required commit statuses and the asset checksum before replacing the file.
 The version command must print the release tag on its own line. A
-binary-only config can omit `services` and `haproxy`.
+binary-only config can omit `services` and `haproxy`. Create `state_dir`
+before using a binary config, and use a canonical install path with an
+existing, symlink-free parent directory.
 
 ```yaml
 binaries:

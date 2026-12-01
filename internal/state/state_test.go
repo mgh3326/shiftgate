@@ -89,7 +89,7 @@ func TestSaveBinaryRequiresSyncableStateParent(t *testing.T) {
 	}
 }
 
-func TestSaveBinaryRequiresDurableStateAncestors(t *testing.T) {
+func TestSaveBinaryAllowsTraverseOnlyProvisionedAncestor(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("requires a user subject to directory permission checks")
 	}
@@ -106,7 +106,7 @@ func TestSaveBinaryRequiresDurableStateAncestors(t *testing.T) {
 	}
 	defer os.Chmod(ancestor, 0o700)
 	pending := &state.BinaryState{Pending: &state.BinaryIntent{Phase: state.BinaryStarting}}
-	if err := st.SaveBinary("tool", pending); !errors.Is(err, os.ErrPermission) {
-		t.Fatalf("journal write with unsyncable state ancestor = %v, want permission error", err)
+	if err := st.SaveBinary("tool", pending); err != nil {
+		t.Fatalf("journal write under provisioned ancestor: %v", err)
 	}
 }

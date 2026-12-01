@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/mgh3326/shiftgate/internal/config"
@@ -32,11 +31,22 @@ type BinaryGate struct {
 // BinaryRelease identifies installed bytes, a download, or a kept copy.
 // Adopted installations have a tag and checksum but no asset or commit.
 type BinaryRelease struct {
-	Tag    string  `json:"tag"`
-	Asset  *string `json:"asset"`
-	SHA256 string  `json:"sha256"`
-	Commit *string `json:"commit"`
-	Path   string  `json:"path"`
+	Tag    string       `json:"tag"`
+	Asset  *string      `json:"asset"`
+	SHA256 string       `json:"sha256"`
+	Commit *string      `json:"commit"`
+	Path   string       `json:"path"`
+	Inode  *BinaryInode `json:"inode,omitempty"`
+}
+
+type BinaryInode struct {
+	Dev uint64 `json:"dev"`
+	Ino uint64 `json:"ino"`
+}
+
+type BinaryWork struct {
+	Path  string      `json:"path"`
+	Inode BinaryInode `json:"inode"`
 }
 
 type BinaryPhase string
@@ -50,17 +60,21 @@ const (
 )
 
 type BinaryIntent struct {
-	OpID          string          `json:"op_id"`
-	Op            string          `json:"op"`
-	Tag           string          `json:"tag"`
-	Phase         BinaryPhase     `json:"phase"`
-	InstallPath   string          `json:"install_path"`
-	CreatedTarget bool            `json:"created_target"`
-	RollbackStep  string          `json:"rollback_step"`
-	Record        json.RawMessage `json:"record"`
-	RecordHandled bool            `json:"record_handled,omitempty"`
-	Candidate     BinaryRelease   `json:"candidate"`
-	Previous      *BinaryRelease  `json:"previous,omitempty"`
+	OpID           string          `json:"op_id"`
+	Op             string          `json:"op"`
+	Tag            string          `json:"tag"`
+	Phase          BinaryPhase     `json:"phase"`
+	InstallPath    string          `json:"install_path"`
+	CreatedTarget  bool            `json:"created_target"`
+	Staged         *BinaryWork     `json:"staged,omitempty"`
+	StagedComplete bool            `json:"staged_complete"`
+	BackupWork     *BinaryWork     `json:"backup_work,omitempty"`
+	RestoreFrom    *BinaryInode    `json:"restore_from,omitempty"`
+	RollbackStep   string          `json:"rollback_step"`
+	Record         json.RawMessage `json:"record"`
+	RecordHandled  bool            `json:"record_handled,omitempty"`
+	Candidate      BinaryRelease   `json:"candidate"`
+	Previous       *BinaryRelease  `json:"previous,omitempty"`
 }
 
 type BinaryOp struct {
@@ -94,7 +108,7 @@ func (s *BinaryState) Installed(path string) *BinaryRelease {
 
 func (s *BinaryState) Previous() *BinaryRelease {
 	for _, kept := range s.Kept {
-		if kept.Tag != s.InstalledTag {
+		if kept.Tag != s.InstalledTag || kept.SHA256 != s.InstalledSHA256 {
 			return &kept
 		}
 	}
@@ -141,23 +155,13 @@ func (st Store) SaveBinary(name string, s *BinaryState) error {
 	if err != nil {
 		return err
 	}
-	dir := st.serviceDir(name)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.Mkdir(st.serviceDir(name), 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
-	resolved, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		return err
-	}
-	// A directory visible to our process may have just been created by a
-	// concurrent operation. Sync all ancestors before publishing the intent.
-	for parent := filepath.Dir(resolved); ; parent = filepath.Dir(parent) {
-		if err := syncDir(parent); err != nil {
-			return fmt.Errorf("sync binary state ancestor %s: %w", parent, err)
-		}
-		if filepath.Dir(parent) == parent {
-			break
-		}
+	// The operator provisions state_dir. Anchor the service directory
+	// entry before publishing a state file that can authorize a switch.
+	if err := syncDir(st.Dir); err != nil {
+		return fmt.Errorf("sync binary state directory: %w", err)
 	}
 	return WriteFileAtomic(st.Path(name), append(b, '\n'), 0o600)
 }
