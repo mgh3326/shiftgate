@@ -260,24 +260,47 @@ func TestBinaryUnitGateRefusal(t *testing.T) {
 }
 
 func TestBinaryUnitRequiresRollbackBaseline(t *testing.T) {
-	u := newUnitFixture(t)
-	if err := os.Remove(u.path); err != nil {
-		t.Fatal(err)
-	}
-	bin := u.gate.Cfg.Binary("tool")
-	bin.Hooks.Preflight, bin.Hooks.Gate = nil, nil
-	u.flag("ready-forward", "9")
-	_, err := u.gate.FollowBinary(t.Context(), "tool")
-	if ExitCode(err) != 1 || !strings.Contains(err.Error(), "no installed binary to roll back to") {
-		t.Fatalf("follow without a rollback baseline = %v (exit %d)", err, ExitCode(err))
-	}
-	if u.requests.Load() != 0 || u.read(u.calls) != "" {
-		t.Fatal("missing baseline reached GitHub or the service")
-	}
-	for _, path := range []string{u.path, u.records, u.gate.Store.Path("tool")} {
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
-			t.Fatalf("no-baseline refusal left %s: %v", path, err)
-		}
+	for _, tracked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tracked=%t", tracked), func(t *testing.T) {
+			u := newUnitFixture(t)
+			statePath := u.gate.Store.Path("tool")
+			var before string
+			if tracked {
+				if err := u.gate.Store.SaveBinary("tool", &state.BinaryState{
+					InstalledTag: "v1.0.0", InstalledSHA256: testSum(u.assets["v1.0.0"]),
+				}); err != nil {
+					t.Fatal(err)
+				}
+				before = u.read(statePath)
+			}
+			if err := os.Remove(u.path); err != nil {
+				t.Fatal(err)
+			}
+			bin := u.gate.Cfg.Binary("tool")
+			bin.Hooks.Preflight, bin.Hooks.Gate = nil, nil
+			u.flag("ready-forward", "9")
+			_, err := u.gate.FollowBinary(t.Context(), "tool")
+			const want = "tool: a unit binary needs an installed build to roll back to; install the first one by hand, then follow adopts it"
+			if ExitCode(err) != 1 || err.Error() != want {
+				t.Fatalf("follow without a rollback baseline = %v (exit %d), want %q", err, ExitCode(err), want)
+			}
+			if u.requests.Load() != 0 || u.read(u.calls) != "" {
+				t.Fatal("missing baseline reached GitHub or the service")
+			}
+			absent := []string{u.path, u.records}
+			if tracked {
+				if u.read(statePath) != before {
+					t.Fatal("missing baseline changed previously installed state")
+				}
+			} else {
+				absent = append(absent, statePath)
+			}
+			for _, path := range absent {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Fatalf("no-baseline refusal left %s: %v", path, err)
+				}
+			}
+		})
 	}
 }
 

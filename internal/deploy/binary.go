@@ -184,6 +184,11 @@ func (g *Gate) runBinary(ctx context.Context, name, op, tag string) (*BinaryResu
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.bin.Timeout.D())
 	defer cancel()
+	if r.bin.Unit != nil {
+		if _, err := os.Lstat(r.path); errors.Is(err, os.ErrNotExist) {
+			return nil, fail(CodeFailed, "%s: a unit binary needs an installed build to roll back to; install the first one by hand, then follow adopts it", name)
+		}
+	}
 	if op == "follow" && r.cur.InstalledTag != "" {
 		if err := verifyInstalledBinary(r.path, r.cur.InstalledSHA256); err != nil {
 			return nil, fail(CodeFailed, "%s: drift: %v", name, err)
@@ -191,9 +196,6 @@ func (g *Gate) runBinary(ctx context.Context, name, op, tag string) (*BinaryResu
 	}
 	if err := r.adopt(ctx); err != nil {
 		return nil, err
-	}
-	if r.bin.Unit != nil && r.cur.InstalledTag == "" {
-		return nil, fail(CodeFailed, "%s: unit deployment has no installed binary to roll back to", name)
 	}
 
 	var candidate state.BinaryRelease
