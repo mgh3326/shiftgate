@@ -440,6 +440,9 @@ func printStatus(w io.Writer, all []deploy.ServiceStatus, asJSON bool) {
 				if b.Pending.RollbackStep != "" {
 					result += "/" + b.Pending.RollbackStep
 				}
+				if b.Pending.RollbackFailedStep != "" {
+					result += " (failed: " + b.Pending.RollbackFailedStep + ")"
+				}
 			}
 		}
 		if st := s.State; st != nil {

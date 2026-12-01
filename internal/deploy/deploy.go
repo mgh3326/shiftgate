@@ -86,12 +86,13 @@ type Gate struct {
 	// GitHubBaseURL defaults to https://api.github.com.
 	GitHubBaseURL string
 	// GitHubWebBaseURL defaults to https://github.com.
-	GitHubWebBaseURL string
-	binaryCheckpoint func(binaryCheckpoint)
-	binaryOpenDir    func(string) (installDirectory, error)
-	recordFileRemove func(string) error
-	Log              io.Writer
-	Now              func() time.Time
+	GitHubWebBaseURL  string
+	binaryCheckpoint  func(binaryCheckpoint)
+	binaryOpenDir     func(string) (installDirectory, error)
+	binaryRecheckOpen func(context.Context, string, installDirectory) (binaryFiles, error)
+	recordFileRemove  func(string) error
+	Log               io.Writer
+	Now               func() time.Time
 
 	// Poll is the runtime-API read-back interval (default 250ms).
 	Poll time.Duration

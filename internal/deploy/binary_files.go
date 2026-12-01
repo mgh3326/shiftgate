@@ -38,15 +38,20 @@ func openBinaryFiles(ctx context.Context, path string, dir installDirectory) (bi
 	if err != nil {
 		return files, err
 	}
+	files.label, err = binarySELinuxLabel(ctx, path)
+	return files, err
+}
+
+func binarySELinuxLabel(ctx context.Context, path string) (string, error) {
 	out, err := exec.CommandContext(ctx, "matchpathcon", "-n", path).Output()
 	if err != nil {
-		return files, fmt.Errorf("matchpathcon -n: %w", err)
+		return "", fmt.Errorf("matchpathcon -n: %w", err)
 	}
-	files.label = strings.TrimSpace(string(out))
-	if files.label == "" {
-		return files, errors.New("matchpathcon returned an empty context")
+	label := strings.TrimSpace(string(out))
+	if label == "" {
+		return "", errors.New("matchpathcon returned an empty context")
 	}
-	return files, nil
+	return label, nil
 }
 
 func binaryDigest(path string) (string, error) {

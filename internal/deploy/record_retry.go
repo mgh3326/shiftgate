@@ -43,6 +43,21 @@ func (g *Gate) deliverOrKeepRecordAfterError(ctx context.Context, service, opID 
 		}
 		defer g.unlockRecordQueue(lock)
 	}
+	// Unit outcomes reach this path without lifecycle locks. Try the hook
+	// first so an inaccessible retry directory cannot suppress delivery.
+	bin := g.Cfg.Binary(service)
+	unlockedUnit := run == nil && bin != nil && bin.Unit != nil
+	if unlockedUnit && g.Cfg.Record != nil && deliveryErr == nil {
+		deliveryErr = runRecordCommand(ctx, g.Cfg.Record, payload)
+		if deliveryErr == nil {
+			if path, err := recordPath(dir, opID, payload); err == nil {
+				if err := removeSyncedFile(path); err != nil {
+					g.logf("%s: clean up delivered record %s: %v", service, opID, err)
+				}
+			}
+			return nil
+		}
+	}
 	path, err := recordPath(dir, opID, payload)
 	if err != nil {
 		return err
@@ -54,7 +69,7 @@ func (g *Gate) deliverOrKeepRecordAfterError(ctx context.Context, service, opID 
 			deliveryErr = err
 		}
 	}
-	if deliveryErr != nil {
+	if deliveryErr != nil && !unlockedUnit {
 		g.logf("%s: record command failed (the operation result stands): %s", service, deliveryErr)
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {

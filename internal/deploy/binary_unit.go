@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -63,44 +64,36 @@ func (r *binaryRun) finishGateRefusal(p *state.BinaryIntent) (*BinaryResult, err
 	return r.gateResult(p, p.GateExitCode)
 }
 
-func (r *binaryRun) failUnitStep(ctx context.Context, p *state.BinaryIntent, reason, step, name string, cause error) error {
-	p.FailedStep = name
-	if err := r.prepareRecord(p, "failure", reason, step, name); err != nil {
-		return r.recoveryError("%s: save failure: %v", name, err)
-	}
-	if !p.RecordHandled {
-		if err := r.deliverOrKeepRecord(context.WithoutCancel(ctx), r.bin.Name, p.OpID, p.Record, r); err != nil {
-			return r.recoveryError("%s: persist failed record delivery: %v", name, err)
-		}
-		p.RecordHandled = true
-		if err := r.saveIntent(p); err != nil {
-			return err
-		}
-	}
-	return r.recoveryError("%s failed in %s: %v", name, p.Phase, cause)
-}
-
 func (r *binaryRun) startAndVerify(ctx context.Context, p *state.BinaryIntent) error {
 	p.SwitchComplete = true
 	if err := r.saveIntent(p); err != nil {
 		return err
 	}
 	if err := r.restartUnit(ctx, p, "forward"); err != nil {
+		var failure binaryRestartFailure
+		if errors.As(err, &failure) {
+			return r.rollbackUnitAfter(ctx, p, "restart", err)
+		}
 		return err
 	}
 	p.Phase = state.BinaryVerifying
 	if err := r.saveIntent(p); err != nil {
 		return err
 	}
-	return r.verifyUnit(ctx, p, "forward")
+	r.checkpoint(checkpointVerifying)
+	return r.verifyUnit(ctx, p)
 }
+
+type binaryRestartFailure int
+
+func (e binaryRestartFailure) Error() string { return fmt.Sprintf("restart rc %d", e) }
 
 func (r *binaryRun) restartUnit(ctx context.Context, p *state.BinaryIntent, phase string) error {
 	if p.RestartDone {
 		return nil
 	}
 	if rc := r.hook(ctx, p, phase, "restart", r.bin.Restart, 0); rc != 0 {
-		return r.failUnitStep(ctx, p, "start_failed", "8", "restart", fmt.Errorf("restart rc %d", rc))
+		return binaryRestartFailure(rc)
 	}
 	r.checkpoint(checkpointRestartReturned)
 	p.RestartDone = true
@@ -188,25 +181,31 @@ func waitBinaryUnit(ctx context.Context, delay time.Duration) error {
 	}
 }
 
-func (r *binaryRun) verifyUnit(ctx context.Context, p *state.BinaryIntent, phase string) error {
-	pid, err := r.pinUnitPID(ctx)
-	if err != nil {
-		return r.failUnitStep(ctx, p, "health_failed", "9", "main_pid", err)
-	}
-	if rc := r.hook(ctx, p, phase, "ready", r.bin.Hooks.Ready, 0); rc != 0 {
-		return r.failUnitStep(ctx, p, "health_failed", "9", "ready", fmt.Errorf("ready rc %d", rc))
-	}
+var errBinaryPIDChanged = errors.New("MainPID changed")
+
+func (r *binaryRun) checkUnitPID(ctx context.Context, pid int) error {
 	status, err := r.readUnit(ctx)
 	if err == nil && status.mainPID != pid {
-		err = fmt.Errorf("MainPID changed from %d to %d", pid, status.mainPID)
+		return fmt.Errorf("%w from %d to %d", errBinaryPIDChanged, pid, status.mainPID)
 	}
+	return err
+}
+
+func (r *binaryRun) verifyUnit(ctx context.Context, p *state.BinaryIntent) error {
+	pid, err := r.pinUnitPID(ctx)
 	if err != nil {
-		return r.failUnitStep(ctx, p, "health_failed", "9", "ready", err)
+		return r.rollbackUnitAfter(ctx, p, "main_pid", err)
 	}
-	r.hook(ctx, p, phase, "after_ready", r.bin.Hooks.AfterReady, 0)
+	if rc := r.hook(ctx, p, "forward", "ready", r.bin.Hooks.Ready, 0); rc != 0 {
+		return r.rollbackUnitAfter(ctx, p, "ready", fmt.Errorf("ready rc %d", rc))
+	}
+	if err := r.checkUnitPID(ctx, pid); err != nil {
+		return r.rollbackUnitAfter(ctx, p, "ready", err)
+	}
+	r.hook(ctx, p, "forward", "after_ready", r.bin.Hooks.AfterReady, 0)
 	if len(r.bin.Hooks.Health) != 0 {
-		if err := r.checkHealthWindow(ctx, p, phase, pid); err != nil {
-			return r.failUnitStep(ctx, p, "health_failed", "9", "health", err)
+		if err := r.checkHealthWindow(ctx, p, "forward", pid); err != nil {
+			return r.rollbackUnitAfter(ctx, p, "health", err)
 		}
 	}
 	return nil
@@ -221,7 +220,10 @@ func (r *binaryRun) checkHealthWindow(ctx context.Context, p *state.BinaryIntent
 		if err != nil {
 			return err
 		}
-		if status.activeState != "active" || status.mainPID != pid {
+		if status.mainPID != pid {
+			return fmt.Errorf("%w from %d to %d (unit is %s)", errBinaryPIDChanged, pid, status.mainPID, status.activeState)
+		}
+		if status.activeState != "active" {
 			return fmt.Errorf("unit is %s with MainPID %d, want active with MainPID %d", status.activeState, status.mainPID, pid)
 		}
 		return nil
@@ -249,4 +251,226 @@ func (r *binaryRun) checkHealthWindow(ctx context.Context, p *state.BinaryIntent
 			return err
 		}
 	}
+}
+
+const (
+	unitRestore  = "restore"
+	unitRestart  = "restart"
+	unitPinPID   = "main_pid"
+	unitReady    = "ready"
+	unitCheckPID = "check_pid"
+	unitWindow   = "health"
+)
+
+// rollbackUnitAfter starts a rollback of the same operation. FailedStep keeps
+// the forward failure even if recovery must report an intervening failure.
+func (r *binaryRun) rollbackUnitAfter(ctx context.Context, p *state.BinaryIntent, step string, cause error) error {
+	p.FailedStep = step
+	p.StagedComplete = false
+	if p.Staged != nil {
+		p.RestoreFrom = &p.Staged.Inode
+	}
+	p.Phase, p.RollbackStep = state.BinaryRollingBack, unitRestore
+	p.RestartDone = false
+	r.logf("%s: %s failed: %v", r.bin.Name, step, cause)
+	if err := r.saveIntent(p); err != nil {
+		return err
+	}
+	return r.resumeUnitRollback(ctx, p)
+}
+
+func (r *binaryRun) resumeUnitRollback(ctx context.Context, p *state.BinaryIntent) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.bin.Timeout.D())
+	defer cancel()
+
+	if p.Previous == nil {
+		return r.failUnitRollback(p, "rollback_restore", unitRestore, errors.New("missing previous build"))
+	}
+	for replay := true; ; replay = false {
+		step := p.RollbackStep
+		if step == unitWindow {
+			if r.bin.HealthWindow == nil {
+				return r.recoveryError("saved rollback step health requires health_window")
+			}
+			if len(r.bin.Hooks.Health) == 0 {
+				return r.recoveryError("saved rollback step health requires hooks.health")
+			}
+		}
+		if replay && step != unitRestore {
+			if _, err := r.rewindUnitRollback(ctx, p); err != nil {
+				return err
+			}
+			step = p.RollbackStep
+		}
+		r.checkpoint(binaryCheckpoint("rollback_" + step))
+		var next string
+		var err error
+		failed := "rollback_health"
+		switch step {
+		case unitRestore:
+			next, failed = unitRestart, "rollback_restore"
+			if err = ctx.Err(); err == nil {
+				err = r.restorePrevious(ctx, p)
+			}
+			if err == nil {
+				err = ctx.Err()
+			}
+		case unitRestart:
+			next, failed = unitPinPID, "rollback_restart"
+			if p.RestartDone {
+				break
+			}
+			if err = ctx.Err(); err == nil {
+				err = r.restartUnit(ctx, p, "rollback")
+				var restartFailure binaryRestartFailure
+				if err != nil && !errors.As(err, &restartFailure) {
+					return err // The restart happened, but its journal write failed.
+				}
+				if err == nil {
+					err = ctx.Err()
+				}
+			}
+		case unitPinPID:
+			next = unitReady
+			p.RollbackPID, err = r.pinUnitPID(ctx)
+		case unitReady:
+			next = unitCheckPID
+			if replay {
+				err = r.checkUnitPID(ctx, p.RollbackPID)
+			}
+			if err == nil {
+				if rc := r.hook(ctx, p, "rollback", "ready", r.bin.Hooks.Ready, 0); rc != 0 {
+					err = fmt.Errorf("ready rc %d", rc)
+				}
+			}
+		case unitCheckPID:
+			if len(r.bin.Hooks.Health) != 0 {
+				next = unitWindow
+			}
+			err = r.checkUnitPID(ctx, p.RollbackPID)
+		case unitWindow:
+			err = r.checkHealthWindow(ctx, p, "rollback", p.RollbackPID)
+		default:
+			return r.recoveryError("unknown rollback step %q", step)
+		}
+		if err != nil {
+			if errors.Is(err, errBinaryPIDChanged) {
+				// Stop this attempt. Recover must check readiness on the
+				// replacement process before accepting its health.
+				p.RollbackStep, p.RollbackPID = unitPinPID, 0
+			}
+			return r.failUnitRollback(p, failed, step, err)
+		}
+		if next == "" {
+			rewound, err := r.finishUnitRollback(ctx, p)
+			if !rewound {
+				return err
+			}
+			continue
+		}
+		p.RollbackStep = next
+		if err := r.saveIntent(p); err != nil {
+			return err
+		}
+	}
+}
+
+func unitForwardFailure(failedStep string) (reason, step string) {
+	if failedStep == "restart" || failedStep == "switch" {
+		return "start_failed", "8"
+	}
+	return "health_failed", "9"
+}
+
+func (r *binaryRun) holdUnitFailure(p *state.BinaryIntent) string {
+	reason, _ := unitForwardFailure(p.FailedStep)
+	if hold := r.cur.Hold; hold == nil || hold.Tag != p.Tag || hold.Reason != reason {
+		r.cur.Hold = &state.BinaryHold{Tag: p.Tag, Reason: reason, At: r.now()}
+	}
+	return reason
+}
+
+func (r *binaryRun) failUnitRollback(p *state.BinaryIntent, failed, step string, cause error) error {
+	r.holdUnitFailure(p)
+	var forward, rollback json.RawMessage
+	var err error
+	if !p.RecordHandled {
+		forward = p.Record // Already saved by older forward implementations.
+		if len(forward) == 0 {
+			_, forwardStep := unitForwardFailure(p.FailedStep)
+			forward, err = r.binaryRecordPayload(p, "failure", forwardStep, p.FailedStep)
+			if err != nil {
+				return r.recoveryError("encode forward failure record: %v", err)
+			}
+		}
+		p.RecordHandled = true
+	}
+	if last := r.cur.LastOp; last == nil || last.OpID != p.OpID || last.Reason != failed || p.RollbackFailedStep != step {
+		rollback, err = r.binaryRecordPayload(p, "failure", failed, step)
+		if err != nil {
+			return r.recoveryError("encode rollback failure record: %v", err)
+		}
+	}
+	p.RollbackFailedStep = step
+	r.cur.LastOp = &state.BinaryOp{OpID: p.OpID, Op: p.Op, Tag: p.Tag, Result: "failure", Reason: failed}
+	if err := r.saveIntent(p); err != nil {
+		return err
+	}
+	for _, payload := range []json.RawMessage{forward, rollback} {
+		if len(payload) != 0 {
+			r.records = append(r.records, binaryRecordAttempt{opID: p.OpID, payload: payload})
+		}
+	}
+	return r.recoveryError("%s (%s): %v", failed, step, cause)
+}
+
+// rewindUnitRollback checks both bytes and context before using a saved
+// cursor or committing the restored build.
+func (r *binaryRun) rewindUnitRollback(ctx context.Context, p *state.BinaryIntent) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, r.recoveryError("check restored binary: %v", err)
+	}
+	open := r.binaryRecheckOpen
+	if open == nil {
+		open = openBinaryFiles
+	}
+	files, err := open(ctx, p.InstallPath, r.root)
+	if err != nil {
+		return false, r.recoveryError("check restored binary: %v", err)
+	}
+	matches, err := files.matches(ctx, files.path, p.Previous.SHA256)
+	if err != nil {
+		return false, r.recoveryError("check restored binary: %v", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return false, r.recoveryError("check restored binary: %v", err)
+	}
+	if matches {
+		return false, nil
+	}
+	p.RollbackStep, p.RestartDone, p.RollbackPID = unitRestore, false, 0
+	if err := r.saveIntent(p); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (r *binaryRun) finishUnitRollback(ctx context.Context, p *state.BinaryIntent) (rewound bool, err error) {
+	rewound, err = r.rewindUnitRollback(ctx, p)
+	if err != nil || rewound {
+		return rewound, err
+	}
+	reason := r.holdUnitFailure(p)
+	r.rememberBackup(p)
+	r.cur.Install(*p.Previous)
+	p.Phase = state.BinaryRollbackFinalizing
+	_, step := unitForwardFailure(p.FailedStep)
+	if err := r.prepareRecord(p, "failure", reason, step, p.FailedStep); err != nil {
+		return false, err
+	}
+	r.checkpoint(binaryCheckpoint(state.BinaryRollbackFinalizing))
+	if err := r.finish(ctx, p); err != nil {
+		return false, err
+	}
+	return false, fail(CodeFailed, "%s %s: %s at %s; previous binary restored", r.bin.Name, p.Tag, reason, p.FailedStep)
 }

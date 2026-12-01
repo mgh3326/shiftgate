@@ -31,6 +31,7 @@ const (
 	checkpointSwitched        binaryCheckpoint = "switched"
 	checkpointRestartReturned binaryCheckpoint = "restart_returned"
 	checkpointRestartSaved    binaryCheckpoint = "restart_saved"
+	checkpointVerifying       binaryCheckpoint = "verifying"
 	checkpointFinalizing      binaryCheckpoint = "finalizing"
 	checkpointStageCreated    binaryCheckpoint = "stage_created"
 	checkpointRestoreRenamed  binaryCheckpoint = "restore_renamed"
@@ -43,6 +44,13 @@ type binaryRun struct {
 	path       string
 	root       installDirectory
 	lock, host *state.Lock
+	records    []binaryRecordAttempt
+	finalizeOp string
+}
+
+type binaryRecordAttempt struct {
+	opID    string
+	payload json.RawMessage
 }
 
 func (g *Gate) beginBinary(name string) (*binaryRun, *state.Lock, error) {
@@ -166,15 +174,79 @@ func (g *Gate) RollbackBinary(ctx context.Context, name string) (*BinaryResult, 
 }
 
 func (g *Gate) runBinary(ctx context.Context, name, op, tag string) (*BinaryResult, error) {
+	return g.runLockedBinary(ctx, name, func(r *binaryRun) (*BinaryResult, error) {
+		return r.runBinary(ctx, op, tag)
+	})
+}
+
+func (g *Gate) runLockedBinary(ctx context.Context, name string, run func(*binaryRun) (*BinaryResult, error)) (*BinaryResult, error) {
 	r, lock, err := g.beginBinary(name)
 	if err != nil {
 		return nil, err
 	}
+	result, err := func() (*BinaryResult, error) {
+		defer lock.Unlock()
+		defer func() { r.host.Unlock() }()
+		return run(r)
+	}()
+	if r.bin.Unit == nil {
+		return result, err
+	}
+	ctx = context.WithoutCancel(ctx)
+	if len(r.records) == 0 {
+		pendingOp := ""
+		if p := r.cur.Pending; p != nil && !p.RecordHandled {
+			pendingOp = p.OpID
+		}
+		g.retryRecords(ctx, name, pendingOp, nil)
+	}
+	for _, record := range r.records {
+		if err := g.deliverOrKeepRecord(ctx, name, record.opID, record.payload); err != nil {
+			r.logf("%s: drop record for op %s: %v", name, record.opID, err)
+		}
+	}
+	if r.finalizeOp != "" {
+		if clearErr := g.clearBinaryFinalization(name, r.finalizeOp); clearErr != nil {
+			return nil, r.recoveryError("clear intent after record attempt: %v", clearErr)
+		}
+	}
+	return result, err
+}
+
+func (g *Gate) clearBinaryFinalization(name, opID string) error {
+	r, lock, err := g.beginBinary(name)
+	if errors.Is(err, state.ErrLocked) {
+		// Another recover may already have cleared the claim and let a
+		// later operation take the lock. It now owns the journal.
+		cur, loadErr := g.Store.LoadBinary(name)
+		if loadErr == nil && !isClaimedBinaryFinalization(cur.Pending, opID) {
+			return nil
+		}
+	}
+	if err != nil {
+		return err
+	}
 	defer lock.Unlock()
+	if !isClaimedBinaryFinalization(r.cur.Pending, opID) {
+		return nil
+	}
+	r.cur.Pending = nil
+	return r.save()
+}
+
+func isClaimedBinaryFinalization(p *state.BinaryIntent, opID string) bool {
+	return p != nil && p.OpID == opID && p.Phase == state.BinaryRollbackFinalizing && p.RecordHandled
+}
+
+func (r *binaryRun) runBinary(ctx context.Context, op, tag string) (*BinaryResult, error) {
+	name := r.bin.Name
+	var err error
 	if p := r.cur.Pending; p != nil {
 		return nil, r.recoveryError("unfinished %s (op %s, phase %s)", p.Op, p.OpID, p.Phase)
 	}
-	r.retryRecords(ctx, name, "", r)
+	if r.bin.Unit == nil {
+		r.retryRecords(ctx, name, "", r)
+	}
 	if hold := r.cur.ManualHold; op == "follow" && hold != nil {
 		return r.result(FollowHeld, "", "manual: "+hold.Reason), nil
 	}
@@ -246,7 +318,6 @@ func (g *Gate) runBinary(ctx context.Context, name, op, tag string) (*BinaryResu
 		r.removeDownload(p)
 		return nil, lockErr(err)
 	}
-	defer host.Unlock()
 	r.host = host
 	for _, argv := range r.bin.Hooks.Preflight {
 		if rc := r.hook(ctx, p, "forward", "preflight", argv, 0); rc != 0 {
@@ -331,13 +402,13 @@ func (r *binaryRun) install(ctx context.Context, p *state.BinaryIntent) (*Binary
 			return nil, r.finishFailure(ctx, p, "start_failed", "8", "version", err)
 		}
 		if r.bin.Unit != nil {
-			return nil, r.failUnitStep(ctx, p, "start_failed", "8", "switch", err)
+			return nil, r.rollbackUnitAfter(ctx, p, "switch", err)
 		}
 		return nil, r.restore(ctx, p, err)
 	}
 	if err := r.syncInstallDir(); err != nil {
 		if r.bin.Unit != nil {
-			return nil, r.failUnitStep(ctx, p, "start_failed", "8", "switch", err)
+			return nil, r.rollbackUnitAfter(ctx, p, "switch", err)
 		}
 		return nil, r.recoveryError("sync install directory: %v", err)
 	}
@@ -520,34 +591,41 @@ func (r *binaryRun) recoveryError(format string, args ...any) error {
 
 func (r *binaryRun) prepareRecord(p *state.BinaryIntent, outcome, reason, step, stepName string) error {
 	r.cur.LastOp = &state.BinaryOp{OpID: p.OpID, Op: p.Op, Tag: p.Tag, Result: outcome, Reason: reason}
-	if r.Cfg.Record != nil && !bool(r.bin.Record) && len(p.Record) == 0 {
-		record := deployRecord{
-			Schema: "deploy-record/v0", Service: r.bin.Name, Target: r.Cfg.Record.Target,
-			DeployedAt: r.now().Format(time.RFC3339Nano), Source: fmt.Sprintf("shiftgate %s op %s", p.Op, p.OpID),
-			HeadSHA: p.Candidate.Commit, Release: &p.Tag, IncludedPRs: []string{}, Result: outcome,
-		}
-		if ref := releaseRef(&p.Candidate); ref != nil {
-			record.DeployedRef = *ref
-		} else {
-			// A rollback can install an adopted kept file with only
-			// local provenance. Name that file rather than a GitHub asset.
-			record.DeployedRef = filepath.Base(p.Candidate.Path) + "@sha256:" + p.Candidate.SHA256
-		}
-		record.PreviousRef = releaseRef(p.Previous)
-		if record.PreviousRef == nil && p.Previous != nil {
-			ref := "local:" + filepath.Base(p.Previous.Path) + "@sha256:" + p.Previous.SHA256
-			record.PreviousRef = &ref
-		}
-		if outcome == "failure" {
-			record.FailedStep, record.FailedStepName = &step, &stepName
-		}
-		payload, err := json.Marshal(record)
+	if len(p.Record) == 0 && !p.RecordHandled {
+		payload, err := r.binaryRecordPayload(p, outcome, step, stepName)
 		if err != nil {
 			return err
 		}
 		p.Record = payload
 	}
 	return r.saveIntent(p)
+}
+
+func (r *binaryRun) binaryRecordPayload(p *state.BinaryIntent, outcome, step, stepName string) (json.RawMessage, error) {
+	if r.Cfg.Record == nil || bool(r.bin.Record) {
+		return nil, nil
+	}
+	record := deployRecord{
+		Schema: "deploy-record/v0", Service: r.bin.Name, Target: r.Cfg.Record.Target,
+		DeployedAt: r.now().Format(time.RFC3339Nano), Source: fmt.Sprintf("shiftgate %s op %s", p.Op, p.OpID),
+		HeadSHA: p.Candidate.Commit, Release: &p.Tag, IncludedPRs: []string{}, Result: outcome,
+	}
+	if ref := releaseRef(&p.Candidate); ref != nil {
+		record.DeployedRef = *ref
+	} else {
+		// A rollback can install an adopted kept file with only
+		// local provenance. Name that file rather than a GitHub asset.
+		record.DeployedRef = filepath.Base(p.Candidate.Path) + "@sha256:" + p.Candidate.SHA256
+	}
+	record.PreviousRef = releaseRef(p.Previous)
+	if record.PreviousRef == nil && p.Previous != nil {
+		ref := "local:" + filepath.Base(p.Previous.Path) + "@sha256:" + p.Previous.SHA256
+		record.PreviousRef = &ref
+	}
+	if outcome == "failure" {
+		record.FailedStep, record.FailedStepName = &step, &stepName
+	}
+	return json.Marshal(record)
 }
 
 func releaseRef(release *state.BinaryRelease) *string {
@@ -578,7 +656,19 @@ func (r *binaryRun) finish(ctx context.Context, p *state.BinaryIntent) error {
 		}
 	}
 	r.removeDownload(p)
-	if !p.RecordHandled {
+	attempt := !p.RecordHandled && len(p.Record) != 0
+	if attempt && r.bin.Unit != nil && p.Phase == state.BinaryRollbackFinalizing {
+		// Claim the saved R7 attempt before releasing the service lock.
+		// Recovery can clear a claimed intent without sending it again.
+		p.RecordHandled = true
+		if err := r.saveIntent(p); err != nil {
+			return err
+		}
+		r.records = append(r.records, binaryRecordAttempt{opID: p.OpID, payload: p.Record})
+		r.finalizeOp = p.OpID
+		return nil
+	}
+	if attempt && r.bin.Unit == nil {
 		if err := r.deliverOrKeepRecord(context.WithoutCancel(ctx), r.bin.Name, p.OpID, p.Record, r); err != nil {
 			return r.recoveryError("persist failed record delivery: %v", err)
 		}
@@ -586,6 +676,9 @@ func (r *binaryRun) finish(ctx context.Context, p *state.BinaryIntent) error {
 	r.cur.Pending = nil
 	if err := r.save(); err != nil {
 		return r.recoveryError("clear intent: %v", err)
+	}
+	if attempt && r.bin.Unit != nil {
+		r.records = append(r.records, binaryRecordAttempt{opID: p.OpID, payload: p.Record})
 	}
 	return nil
 }

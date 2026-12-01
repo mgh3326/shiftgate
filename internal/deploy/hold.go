@@ -20,21 +20,21 @@ func (g *Gate) Unhold(ctx context.Context, name string) error {
 
 func (g *Gate) setManualHold(ctx context.Context, name string, hold *state.ManualHold) error {
 	if g.Cfg.Binary(name) != nil {
-		r, lock, err := g.beginBinary(name)
-		if err != nil {
-			return err
-		}
-		defer lock.Unlock()
-		pendingOp := ""
-		if r.cur.Pending != nil {
-			pendingOp = r.cur.Pending.OpID
-		}
-		r.retryRecords(ctx, name, pendingOp, r)
-		if r.cur.ManualHold == nil && hold == nil {
-			return nil
-		}
-		r.cur.ManualHold = hold
-		return r.save()
+		_, err := g.runLockedBinary(ctx, name, func(r *binaryRun) (*BinaryResult, error) {
+			if r.bin.Unit == nil {
+				pendingOp := ""
+				if r.cur.Pending != nil {
+					pendingOp = r.cur.Pending.OpID
+				}
+				r.retryRecords(ctx, name, pendingOp, r)
+			}
+			if r.cur.ManualHold == nil && hold == nil {
+				return nil, nil
+			}
+			r.cur.ManualHold = hold
+			return nil, r.save()
+		})
+		return err
 	}
 	ss, err := g.begin(ctx, name)
 	if err != nil {

@@ -19,11 +19,13 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 			return nil, fail(CodeRecovery, "%s: state_dir must be provisioned for binaries: %s", name, g.Store.Dir)
 		}
 	}
-	r, lock, err := g.beginBinary(name)
-	if err != nil {
-		return nil, err
-	}
-	defer lock.Unlock()
+	return g.runLockedBinary(ctx, name, func(r *binaryRun) (*BinaryResult, error) {
+		return r.recoverBinary(ctx)
+	})
+}
+
+func (r *binaryRun) recoverBinary(ctx context.Context) (*BinaryResult, error) {
+	name := r.bin.Name
 	p := r.cur.Pending
 	if p != nil {
 		if p.InstallPath != r.path {
@@ -36,27 +38,28 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 			return nil, r.recoveryError("invalid operation ID %q", p.OpID)
 		}
 	}
-	pendingOp := ""
-	if p != nil && !p.RecordHandled {
-		pendingOp = p.OpID
-	}
-	// Post-switch unit recovery must leave even queued records untouched.
-	unitInProgress := p != nil && r.bin.Unit != nil && (p.Phase == state.BinaryStarting || p.Phase == state.BinaryVerifying)
-	if !unitInProgress {
+	if r.bin.Unit == nil {
+		if p != nil && p.Phase == state.BinaryRollingBack && p.FailedStep != "" {
+			return nil, r.recoveryError("saved rollback step %s requires unit", p.RollbackStep)
+		}
+		pendingOp := ""
+		if p != nil && !p.RecordHandled {
+			pendingOp = p.OpID
+		}
 		r.retryRecords(ctx, name, pendingOp, r)
 	}
-	if p == nil && len(r.cur.Kept) == 0 {
-		return r.result("idle", r.cur.InstalledTag, ""), nil
+	unitInProgress := p != nil && r.bin.Unit != nil
+	if p == nil {
+		canPrune := r.cur.LastOp != nil && r.cur.LastOp.Result == "success"
+		if len(r.cur.Kept) == 0 || (r.bin.Unit != nil && !canPrune) {
+			return r.result("idle", r.cur.InstalledTag, ""), nil
+		}
 	}
 	host, err := r.Store.LockHost(true, r.hostWait())
 	if err != nil {
 		return nil, lockErr(err)
 	}
-	defer host.Unlock()
 	r.host = host
-	if unitInProgress && (p.Phase == state.BinaryVerifying || p.SwitchComplete) {
-		return nil, r.unitRecoveryError()
-	}
 	if err := r.openInstallDir(); err != nil {
 		return nil, r.recoveryError("%v", err)
 	}
@@ -95,6 +98,9 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 	case state.BinaryStaging:
 		return nil, r.finishFailure(ctx, p, "interrupted", "7", "staging", errors.New("staging interrupted"))
 	case state.BinaryStarting:
+		if unitInProgress && p.SwitchComplete {
+			return nil, r.recoverUnitAfterSwitch(ctx, p)
+		}
 		sum, err := (binaryFiles{path: p.InstallPath, dir: r.root}).digest(p.InstallPath)
 		if err != nil {
 			return nil, r.recoveryError("identify installed file: %v", err)
@@ -102,19 +108,24 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 		if unitInProgress && sum == p.Candidate.SHA256 &&
 			(p.Previous == nil || sum != p.Previous.SHA256 ||
 				(p.Staged != nil && r.ownedInstallFile(p.InstallPath, &p.Staged.Inode))) {
-			return nil, r.unitRecoveryError()
+			return nil, r.recoverUnitAfterSwitch(ctx, p)
 		}
 		if (p.Previous == nil && sum == "") || (p.Previous != nil && sum == p.Previous.SHA256) {
-			if unitInProgress {
-				r.retryRecords(ctx, name, pendingOp, r)
-			}
 			return nil, r.finishFailure(ctx, p, "interrupted", "8", "switch", errors.New("switch interrupted"))
 		}
 		if sum != p.Candidate.SHA256 {
 			return nil, r.recoveryError("installed file matches neither side of the switch")
 		}
 		return nil, r.restore(ctx, p, errors.New("interrupted after switch"))
+	case state.BinaryVerifying:
+		if unitInProgress {
+			return nil, r.recoverUnitAfterSwitch(ctx, p)
+		}
+		return nil, r.recoveryError("unknown phase %q", p.Phase)
 	case state.BinaryRollingBack:
+		if r.bin.Unit != nil {
+			return nil, r.resumeUnitRollback(ctx, p)
+		}
 		return nil, r.restore(ctx, p, errors.New("interrupted while restoring the previous binary"))
 	case state.BinaryRollbackFinalizing:
 		if err := r.finish(ctx, p); err != nil {
@@ -132,8 +143,19 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 	}
 }
 
-func (r *binaryRun) unitRecoveryError() error {
-	return fail(CodeRecovery, "%s: automatic rollback arrives with hk 7814; restore by hand or wait", r.bin.Name)
+func (r *binaryRun) recoverUnitAfterSwitch(ctx context.Context, p *state.BinaryIntent) error {
+	step := p.FailedStep // Older intents may already record the forward failure.
+	if step == "" {
+		switch {
+		case p.Phase == state.BinaryVerifying:
+			step = "verifying"
+		case p.SwitchComplete:
+			step = "restart"
+		default:
+			step = "switch"
+		}
+	}
+	return r.rollbackUnitAfter(ctx, p, step, fmt.Errorf("interrupted in %s", p.Phase))
 }
 
 func (r *binaryRun) finishFailure(ctx context.Context, p *state.BinaryIntent, reason, step, name string, cause error) error {

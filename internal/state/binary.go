@@ -77,10 +77,14 @@ type BinaryIntent struct {
 	FailedStep     string          `json:"failed_step,omitempty"`
 	GateExitCode   int             `json:"gate_exit_code,omitempty"`
 	RollbackStep   string          `json:"rollback_step"`
+	RollbackPID    int             `json:"rollback_pid,omitempty"`
 	Record         json.RawMessage `json:"record"`
 	RecordHandled  bool            `json:"record_handled,omitempty"`
 	Candidate      BinaryRelease   `json:"candidate"`
 	Previous       *BinaryRelease  `json:"previous,omitempty"`
+
+	// The failed step can differ from the next step that recover runs.
+	RollbackFailedStep string `json:"rollback_failed_step,omitempty"`
 }
 
 type BinaryOp struct {
