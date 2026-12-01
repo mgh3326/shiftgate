@@ -108,9 +108,6 @@ func (r *binaryRun) verifyRollbackTarget(ctx context.Context, previous *state.Bi
 }
 
 func (r *binaryRun) stageSymlink(ctx context.Context, f binaryFiles, p *state.BinaryIntent) error {
-	if r.reservedByFileLayout(f.path) {
-		return fmt.Errorf("%w: %s is reserved for a file layout", errForeignBinaryFile, f.path)
-	}
 	target, err := r.linkTarget()
 	if err != nil {
 		return err
@@ -341,11 +338,10 @@ func (r *binaryRun) cleanSymlinkTarget(p *state.BinaryIntent) error {
 		r.logf("%s: keep %s: %v", r.bin.Name, p.Target, err)
 		return nil
 	}
-	path := r.targetPath(p.Target)
-	if protected[p.Target] || r.reservedByFileLayout(path) {
+	if protected[p.Target] {
 		return nil
 	}
-	return r.removeOwnedWork(&state.BinaryWork{Path: path, Inode: p.Staged.Inode})
+	return r.removeOwnedWork(&state.BinaryWork{Path: r.targetPath(p.Target), Inode: p.Staged.Inode})
 }
 
 func (r *binaryRun) restoreLink(ctx context.Context, p *state.BinaryIntent) error {
@@ -406,8 +402,7 @@ func (r *binaryRun) pruneSymlink() {
 	files := binaryFiles{path: r.path, dir: r.root}
 	for _, entry := range entries {
 		name := entry.Name()
-		if name == current || protected[name] || !entry.Type().IsRegular() || !matchesName(name) ||
-			r.reservedByFileLayout(r.targetPath(name)) {
+		if name == current || protected[name] || !entry.Type().IsRegular() || !matchesName(name) {
 			continue
 		}
 		file, err := files.open(r.targetPath(name))
@@ -452,15 +447,6 @@ func (r *binaryRun) pruneSymlink() {
 			r.logf("%s: persist pruned binaries: %v", r.bin.Name, err)
 		}
 	}
-}
-
-func (r *binaryRun) reservedByFileLayout(path string) bool {
-	for _, other := range r.Cfg.Binaries {
-		if other.Layout.ReservesFilePath(path) {
-			return true
-		}
-	}
-	return false
 }
 
 // Cleanup and prune run under the host lock shared by these binaries.

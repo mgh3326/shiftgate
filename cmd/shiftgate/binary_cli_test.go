@@ -372,3 +372,46 @@ func TestCLIBinarySymlinkREADMEExample(t *testing.T) {
 		t.Fatalf("README example: exit %d, %s", code, out)
 	}
 }
+
+func TestCLIBinarySymlinkRequiresDedicatedDirectory(t *testing.T) {
+	const symlink = `symlink: {dir: /unused, name: "panewire-{sha8}", link: panewire-current}`
+	otherLink := strings.Replace(symlink, "panewire-current", "panewire-other", 1)
+	const file = "file: /unused/tool"
+	const otherFile = "file: /unused/other"
+	for _, tc := range []struct {
+		name, first, second string
+		code                int
+	}{
+		{"symlink_with_file", symlink, otherFile, 78},
+		{"file_with_symlink", file, otherLink, 78},
+		{"two_symlinks", symlink, otherLink, 78},
+		{"two_files", file, otherFile, 0},
+		{"separate_dirs", symlink, strings.Replace(otherLink, "/unused", "/unused/separate", 1), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, binaryFields, _ := strings.Cut(binaryEntry, "  - name: tool\n")
+			entry := strings.Replace(binaryEntry, file, tc.first, 1) +
+				"  - name: other\n" + strings.Replace(binaryFields, file, tc.second, 1)
+			c := binaryCLI(t, entry)
+			if err := os.Mkdir(filepath.Join(filepath.Dir(c.config), "separate"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			code, out := c.run("status", "--json")
+			if code != tc.code || (tc.code == 78 && !strings.Contains(out, "a symlink-layout dir belongs to one binary")) {
+				t.Fatalf("exit %d, want %d: %s", code, tc.code, out)
+			}
+		})
+	}
+}
+
+func TestCLIBinarySymlinkRefusesDotBasenames(t *testing.T) {
+	for _, link := range []string{".", ".."} {
+		t.Run(link, func(t *testing.T) {
+			layout := fmt.Sprintf(`symlink: {dir: /unused, name: "panewire-{sha8}", link: %q}`, link)
+			entry := strings.Replace(binaryEntry, "file: /unused/tool", layout, 1)
+			if code, out := binaryCLI(t, entry).run("status", "--json"); code != 78 || !strings.Contains(out, "layout.symlink.link must be a basename") {
+				t.Fatalf("exit %d, want 78 for link %q: %s", code, link, out)
+			}
+		})
+	}
+}

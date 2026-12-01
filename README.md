@@ -456,12 +456,14 @@ rollback returns exit 3 and leaves an intent that `recover` can resume.
 The `stop`, `start` and `hooks.before_start` keys are reserved.
 
 For versioned executables, set `layout.symlink` in place of `layout.file`.
-Use an existing, canonical, symlink-free `dir`, a basename template `name`
-containing `{sha8}` (the release commit prefix) and/or `{tag}`, and a
-basename `link`. The link points to a regular executable in the same
-directory. Shiftgate adopts the target by running the version command on
-it, then installs each release under its rendered name and switches the
-link atomically. Rollback points the link back to the previous target.
+Use an existing, canonical, symlink-free `dir` dedicated to one configured
+binary. Unmanaged files such as startup scripts can stay in that directory.
+Set a basename template `name` containing `{sha8}` (the release commit prefix)
+and/or `{tag}`, and a basename `link`. The link points to a regular
+executable directly in the same directory. Shiftgate can adopt a target
+whose name predates the template by running the version command on it.
+It installs each release under its rendered name and switches the link
+atomically. Rollback points the link back to the previous target.
 Pruning retains the active target, the previous target, and the newest
 `keep` other regular files matching the name template, by modification time.
 If two release tags point to the same commit, a commit-only template renders

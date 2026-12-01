@@ -509,35 +509,53 @@ func TestBinarySymlinkRecoveryKeepsStageReusedByPeer(t *testing.T) {
 	}
 }
 
-func TestBinarySymlinkPruneProtectsFileLayoutBackup(t *testing.T) {
+func TestBinarySymlinkAdoptsAndRetainsLegacyTarget(t *testing.T) {
 	f := newSymlinkFixture(t)
-	tool := f.gate.Cfg.Binary("tool")
-	*tool.Keep = 0
-	fileBin := *tool
-	fileBin.Name = "worker"
-	fileBin.Layout = config.BinaryLayout{File: filepath.Join(filepath.Dir(f.path), "worker")}
-	f.gate.Cfg.Binaries = append(f.gate.Cfg.Binaries, &fileBin)
-	f.write(fileBin.Layout.File, f.assets["v1.0.0"], 0o700)
-	keep := 1
-	fileBin.Keep = &keep
-	if result, err := f.gate.FollowBinary(t.Context(), fileBin.Name); err != nil || result.Action != FollowDeployed {
-		t.Fatalf("file follow: %+v, %v", result, err)
-	}
-	backup := keptBinaryPath(fileBin.Layout.File, "v1.0.0", testSum(f.assets["v1.0.0"]))
-	f.follow(0, FollowDeployed, "")
-	// A template change after the intent is clear must preserve file
-	// sidecars when successful-operation pruning is replayed.
-	tool.Layout.Symlink.Name = "worker.prev-{tag}-{sha8}"
-	if result, err := f.gate.RecoverBinary(t.Context(), "tool"); err != nil || result.Action != "idle" {
-		t.Fatalf("prune replay: %+v, %v", result, err)
-	}
-	if f.read(backup) != f.assets["v1.0.0"] {
-		t.Fatal("symlink pruning lost file layout's backup")
-	}
-	if _, err := f.gate.RollbackBinary(t.Context(), fileBin.Name); err != nil {
+	dir := filepath.Dir(f.path)
+	const legacy = "panewire-e5b4a0c"
+	if err := os.Rename(filepath.Join(dir, oldLinkTarget), filepath.Join(dir, legacy)); err != nil {
 		t.Fatal(err)
 	}
-	if f.read(fileBin.Layout.File) != f.assets["v1.0.0"] {
-		t.Fatal("file rollback did not restore the previous build")
+	if err := os.Remove(f.path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(legacy, f.path); err != nil {
+		t.Fatal(err)
+	}
+
+	bin := f.gate.Cfg.Binary("tool")
+	bin.Layout.Symlink.Name = "panewire-{tag}-{sha8}"
+	*bin.Keep = 0
+	const initial, first, second = "v1.0.0", "v1.1.0", "v1.2.0"
+	f.latest = initial
+	f.follow(0, FollowUpToDate, "")
+	if s := f.state(); s.InstalledTarget != legacy || s.InstalledTag != initial {
+		t.Fatalf("legacy adoption: %+v", s)
+	}
+	f.latest = first
+	f.follow(0, FollowDeployed, "")
+	if _, err := f.gate.RollbackBinary(t.Context(), "tool"); err != nil {
+		t.Fatal(err)
+	}
+	assertLinkTarget(t, f.path, legacy)
+	if _, err := f.gate.DeployBinary(t.Context(), "tool", first); err != nil {
+		t.Fatal(err)
+	}
+
+	f.release(second, binaryScript(second))
+	f.latest = second
+	obsolete := filepath.Join(dir, "panewire-v0.9.0-cccc1234")
+	f.write(obsolete, "obsolete", 0o700)
+	f.write(filepath.Join(dir, "start.sh"), "unmanaged", 0o700)
+	f.follow(0, FollowDeployed, "")
+	assertLinkTarget(t, f.path, bin.Layout.Symlink.Render(second, testCommit))
+	if previous := f.state().Previous(); previous == nil || previous.Tag != first {
+		t.Fatalf("expected %s as previous, got %+v", first, previous)
+	}
+	if _, err := os.Stat(obsolete); !os.IsNotExist(err) {
+		t.Fatalf("matching obsolete target was not pruned: %v", err)
+	}
+	if f.read(filepath.Join(dir, legacy)) != f.assets[initial] || f.read(filepath.Join(dir, "start.sh")) != "unmanaged" {
+		t.Fatal("prune changed an out-of-pattern file")
 	}
 }

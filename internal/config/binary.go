@@ -80,7 +80,8 @@ func (l BinaryLayout) Validate() error {
 }
 
 func ValidBinaryBasename(name string) bool {
-	return filepath.IsLocal(name) && filepath.Base(name) == name && !strings.ContainsRune(name, 0)
+	return name != "." && name != ".." && filepath.IsLocal(name) &&
+		filepath.Base(name) == name && !strings.ContainsRune(name, 0)
 }
 
 func (s BinarySymlink) Render(tag, commit string) string {
@@ -411,13 +412,18 @@ func (b *Binary) validateLifecycle(where string, bad func(string, ...any)) {
 	}
 }
 
-// Reserve each binary's install, staging, and versioned backup names.
+// Reserve install directories for symlink layouts and sidecar names for file layouts.
 func validateBinaryPaths(binaries []*Binary, bad func(string, ...any)) {
 	for i, a := range binaries {
 		x := filepath.Clean(a.Layout.Path())
+		dir := filepath.Dir(x)
 		for _, b := range binaries[:i] {
 			y := filepath.Clean(b.Layout.Path())
-			if x == y || binaryPathReserved(x, b.Layout) || binaryPathReserved(y, a.Layout) {
+			if (a.Layout.Symlink != nil || b.Layout.Symlink != nil) && dir == filepath.Dir(y) {
+				bad("%s and %s share %s; a symlink-layout dir belongs to one binary", a.Name, b.Name, dir)
+				continue
+			}
+			if x == y || binarySidecarOf(x, y) || binarySidecarOf(y, x) {
 				bad("overlapping binary paths: %s (%s) and %s (%s)", a.Name, x, b.Name, y)
 			}
 		}
@@ -456,24 +462,6 @@ func BinaryWorkPrefix(path string) string {
 
 var keptSuffixRE = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{8}$`)
 var workSuffixRE = regexp.MustCompile(`^[0-9a-f]{8}\.(backup|stage|restore)$`)
-
-var symlinkWorkSuffixRE = regexp.MustCompile(`^[0-9a-f]{8}\.(stage|link)$`)
-
-func binaryPathReserved(path string, layout BinaryLayout) bool {
-	if s := layout.Symlink; s != nil && filepath.Dir(path) == s.Dir {
-		matchesName, err := s.NameMatcher()
-		name := filepath.Base(path)
-		prefix := BinaryWorkPrefix(layout.Path())
-		return (err == nil && matchesName(name)) ||
-			(strings.HasPrefix(name, prefix) && symlinkWorkSuffixRE.MatchString(strings.TrimPrefix(name, prefix)))
-	}
-	return binarySidecarOf(path, layout.Path())
-}
-
-// ReservesFilePath reports whether a file layout owns the path or its name.
-func (l BinaryLayout) ReservesFilePath(path string) bool {
-	return l.Symlink == nil && l.File != "" && (path == l.File || binarySidecarOf(path, l.File))
-}
 
 func binarySidecarOf(path, installed string) bool {
 	if suffix, ok := strings.CutPrefix(path, installed+".prev-"); ok && keptSuffixRE.MatchString(suffix) {
