@@ -37,7 +37,7 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 		}
 	}
 	pendingOp := ""
-	if p != nil && !p.RecordHandled {
+	if p != nil && (!p.RecordHandled || (p.ForwardRecord != nil && !p.ForwardRecord.Handled)) {
 		pendingOp = p.OpID
 	}
 	// Defer record retries until we know whether a starting unit switched.

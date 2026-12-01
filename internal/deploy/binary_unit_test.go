@@ -252,17 +252,18 @@ func assertRollbackTrace(t *testing.T, trace, opID, version, pid string) {
 }
 
 func TestBinaryUnitRollbackHealthFailure(t *testing.T) {
-	for _, tc := range []struct{ step, action string }{
-		{unitReady, "ready:*) exit 6;;"},
-		{unitCheckPID, `ready:forward) exit 6;; ready:rollback) echo 43 > "$(dirname "$4")/pid";;`},
-		{unitWindow, "ready:forward|health:rollback) exit 6;;"},
+	for _, tc := range []struct{ step, cursor, action string }{
+		{unitReady, unitReady, "ready:*) exit 6;;"},
+		{unitCheckPID, unitPinPID, `ready:forward) exit 6;; ready:rollback) echo 43 > "$(dirname "$4")/pid";;`},
+		{unitWindow, unitWindow, "ready:forward|health:rollback) exit 6;;"},
 	} {
 		t.Run(tc.step, func(t *testing.T) {
 			f := newReleaseFixture(t)
 			f.old()
 			f.tracedUnit(tc.action)
 			f.follow(3, "", "")
-			f.assertStoppedUnitRollback(tc.step, "rollback_health")
+			f.assertUnitRollbackCursor(tc.cursor)
+			f.assertFailedUnitRecord("rollback_health", tc.step)
 		})
 	}
 }
@@ -294,14 +295,114 @@ func TestBinaryUnitRollbackRetryAfterHealthFailure(t *testing.T) {
 	}
 }
 
+func TestBinaryUnitRollbackRepinsChangedPID(t *testing.T) {
+	for _, step := range []string{unitCheckPID, unitWindow} {
+		t.Run(step, func(t *testing.T) {
+			f := newReleaseFixture(t)
+			f.old()
+			original := f.read(f.path)
+			hook := "ready:rollback"
+			if step == unitWindow {
+				hook = "health:rollback"
+			}
+			_, trace := f.tracedUnit(fmt.Sprintf(`ready:forward) exit 6;;
+%s) echo 43 > "$(dirname "$4")/pid";;`, hook))
+			f.follow(3, "", "")
+			f.assertFailedUnitRecord("rollback_health", step)
+			f.recoverUnit(1)
+			f.assertUnitRestored(original, "health_failed")
+			log := f.read(trace)
+			if strings.Count(log, "restart rollback ") != 1 || strings.Count(log, "ready rollback ") != 2 ||
+				strings.Count(log, " v1.0.0 43\n") < 2 {
+				t.Fatalf("want readiness and window on replacement PID without another restart: %s", log)
+			}
+		})
+	}
+}
+
+func TestBinaryUnitRollbackRecordsEachFailedStep(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.old()
+	flag := filepath.Join(filepath.Dir(f.path), "reject-ready")
+	f.write(flag, "", 0o600)
+	f.tracedUnit(fmt.Sprintf("ready:forward|health:rollback) exit 6;; ready:rollback) [ ! -e %q ] || exit 6;;", flag))
+	f.follow(3, "", "")
+	f.assertStoppedUnitRollback(unitReady, "rollback_health")
+	if err := os.Remove(flag); err != nil {
+		t.Fatal(err)
+	}
+	f.recoverUnit(3)
+	f.recoverUnit(3)
+	lines := f.recordLines()
+	var rec deployRecord
+	if len(lines) != 2 || json.Unmarshal([]byte(lines[1]), &rec) != nil ||
+		rec.FailedStep == nil || *rec.FailedStep != "rollback_health" || rec.FailedStepName == nil || *rec.FailedStepName != unitWindow {
+		t.Fatalf("want one ready failure record and one health window failure record, got %q", lines)
+	}
+}
+
+func TestBinaryUnitRollbackKeepsLegacyForwardRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		delivered, rollbackFails bool
+	}{
+		{"delivered", true, false},
+		{"pending delivery", false, false},
+		{"delivered before rollback failure", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newReleaseFixture(t)
+			f.old()
+			flag := filepath.Join(filepath.Dir(f.path), "reject-ready")
+			b, _ := f.tracedUnit(fmt.Sprintf("ready:rollback) [ ! -e %q ] || exit 6;;", flag))
+			f.interruptUnitAt(checkpointVerifying)
+			s := f.state()
+			p := s.Pending
+			p.FailedStep, p.RecordHandled = "ready", tc.delivered
+			r := binaryRun{Gate: f.gate, bin: b, cur: s}
+			if err := r.prepareRecord(p, "failure", "health_failed", "9", "ready"); err != nil {
+				t.Fatal(err)
+			}
+			saved := string(p.Record)
+			if tc.delivered {
+				f.write(f.records, saved+"\n", 0o600)
+			}
+			if tc.rollbackFails {
+				f.write(flag, "", 0o600)
+				f.recoverUnit(3)
+				if err := os.Remove(flag); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.recoverUnit(1)
+			f.assertInstalled("v1.0.0")
+			lines := f.recordLines()
+			if tc.rollbackFails {
+				if len(lines) != 2 {
+					t.Fatalf("want the original failure and one rollback failure, got %q", lines)
+				}
+				lines = lines[:1]
+			}
+			if len(lines) != 1 || lines[0] != saved {
+				t.Fatalf("want the original forward failure payload once, got %q", lines)
+			}
+		})
+	}
+}
+
 func (f *releaseFixture) assertStoppedUnitRollback(step, failed string) {
+	f.t.Helper()
+	f.assertUnitRollbackCursor(step)
+	f.assertFailedUnitRecord(failed, step)
+}
+
+func (f *releaseFixture) assertUnitRollbackCursor(step string) {
 	f.t.Helper()
 	s := f.state()
 	if s.Pending == nil || s.Pending.Phase != state.BinaryRollingBack || s.Pending.RollbackStep != step ||
 		s.Hold == nil || s.Hold.Tag != f.latest || s.Hold.Reason != "health_failed" {
 		f.t.Fatalf("wrong stopped rollback: pending=%+v hold=%+v", s.Pending, s.Hold)
 	}
-	f.assertFailedUnitRecord(failed, step)
 }
 
 func TestBinaryUnitRollbackRestoreOrRestartFailure(t *testing.T) {

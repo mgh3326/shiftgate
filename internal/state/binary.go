@@ -60,6 +60,12 @@ const (
 	BinaryRollingBack        BinaryPhase = "rolling_back"
 )
 
+// BinarySavedRecord retains an older forward failure during unit rollback.
+type BinarySavedRecord struct {
+	Payload json.RawMessage `json:"payload"`
+	Handled bool            `json:"handled,omitempty"`
+}
+
 type BinaryIntent struct {
 	OpID           string       `json:"op_id"`
 	Op             string       `json:"op"`
@@ -82,6 +88,10 @@ type BinaryIntent struct {
 	RecordHandled  bool            `json:"record_handled,omitempty"`
 	Candidate      BinaryRelease   `json:"candidate"`
 	Previous       *BinaryRelease  `json:"previous,omitempty"`
+
+	// The failed step can differ from the next step that recover runs.
+	RollbackFailedStep string             `json:"rollback_failed_step,omitempty"`
+	ForwardRecord      *BinarySavedRecord `json:"forward_record,omitempty"`
 }
 
 type BinaryOp struct {

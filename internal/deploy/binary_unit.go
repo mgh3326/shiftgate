@@ -180,10 +180,12 @@ func waitBinaryUnit(ctx context.Context, delay time.Duration) error {
 	}
 }
 
+var errBinaryPIDChanged = errors.New("MainPID changed")
+
 func (r *binaryRun) checkUnitPID(ctx context.Context, pid int) error {
 	status, err := r.readUnit(ctx)
 	if err == nil && status.mainPID != pid {
-		return fmt.Errorf("MainPID changed from %d to %d", pid, status.mainPID)
+		return fmt.Errorf("%w from %d to %d", errBinaryPIDChanged, pid, status.mainPID)
 	}
 	return err
 }
@@ -217,7 +219,10 @@ func (r *binaryRun) checkHealthWindow(ctx context.Context, p *state.BinaryIntent
 		if err != nil {
 			return err
 		}
-		if status.activeState != "active" || status.mainPID != pid {
+		if status.mainPID != pid {
+			return fmt.Errorf("%w from %d to %d (unit is %s)", errBinaryPIDChanged, pid, status.mainPID, status.activeState)
+		}
+		if status.activeState != "active" {
 			return fmt.Errorf("unit is %s with MainPID %d, want active with MainPID %d", status.activeState, status.mainPID, pid)
 		}
 		return nil
@@ -265,7 +270,12 @@ func (r *binaryRun) rollbackUnitAfter(ctx context.Context, p *state.BinaryIntent
 		p.RestoreFrom = &p.Staged.Inode
 	}
 	p.Phase, p.RollbackStep = state.BinaryRollingBack, unitRestore
-	p.RestartDone, p.Record, p.RecordHandled = false, nil, false
+	p.RestartDone = false
+	if len(p.Record) != 0 {
+		// Older versions recorded the forward failure before recovery.
+		p.ForwardRecord = &state.BinarySavedRecord{Payload: p.Record, Handled: p.RecordHandled}
+		p.Record, p.RecordHandled = nil, false
+	}
 	if err := r.saveIntent(p); err != nil {
 		return err
 	}
@@ -278,7 +288,7 @@ func (r *binaryRun) resumeUnitRollback(ctx context.Context, p *state.BinaryInten
 	defer cancel()
 
 	if p.Previous == nil {
-		return r.failUnitRollback(ctx, p, "rollback_restore", errors.New("missing previous build"))
+		return r.failUnitRollback(ctx, p, "rollback_restore", unitRestore, errors.New("missing previous build"))
 	}
 	for replay := true; ; replay = false {
 		step := p.RollbackStep
@@ -334,7 +344,12 @@ func (r *binaryRun) resumeUnitRollback(ctx context.Context, p *state.BinaryInten
 			return r.recoveryError("unknown rollback step %q", step)
 		}
 		if err != nil {
-			return r.failUnitRollback(ctx, p, failed, err)
+			if errors.Is(err, errBinaryPIDChanged) {
+				// Stop this attempt. Recover must check readiness on the
+				// replacement process before accepting its health.
+				p.RollbackStep, p.RollbackPID = unitPinPID, 0
+			}
+			return r.failUnitRollback(ctx, p, failed, step, err)
 		}
 		if next == "" {
 			return r.finishUnitRollback(ctx, p)
@@ -357,12 +372,13 @@ func (r *binaryRun) holdUnitFailure(p *state.BinaryIntent) (reason, step string)
 	return reason, step
 }
 
-func (r *binaryRun) failUnitRollback(ctx context.Context, p *state.BinaryIntent, failed string, cause error) error {
+func (r *binaryRun) failUnitRollback(ctx context.Context, p *state.BinaryIntent, failed, step string, cause error) error {
 	r.holdUnitFailure(p)
-	if last := r.cur.LastOp; last == nil || last.OpID != p.OpID || last.Reason != failed {
+	if last := r.cur.LastOp; last == nil || last.OpID != p.OpID || last.Reason != failed || p.RollbackFailedStep != step {
 		p.Record, p.RecordHandled = nil, false
 	}
-	if err := r.prepareRecord(p, "failure", failed, failed, p.RollbackStep); err != nil {
+	p.RollbackFailedStep = step
+	if err := r.prepareRecord(p, "failure", failed, failed, step); err != nil {
 		return r.recoveryError("%s failed (%v); save failure: %v", failed, cause, err)
 	}
 	if !p.RecordHandled {
@@ -374,7 +390,7 @@ func (r *binaryRun) failUnitRollback(ctx context.Context, p *state.BinaryIntent,
 			return err
 		}
 	}
-	return r.recoveryError("%s (%s): %v", failed, p.RollbackStep, cause)
+	return r.recoveryError("%s (%s): %v", failed, step, cause)
 }
 
 func (r *binaryRun) finishUnitRollback(ctx context.Context, p *state.BinaryIntent) error {
@@ -383,6 +399,10 @@ func (r *binaryRun) finishUnitRollback(ctx context.Context, p *state.BinaryInten
 	r.cur.Install(*p.Previous)
 	p.Phase = state.BinaryRollbackFinalizing
 	p.Record, p.RecordHandled = nil, false
+	if saved := p.ForwardRecord; saved != nil {
+		p.Record, p.RecordHandled = saved.Payload, saved.Handled
+		p.ForwardRecord = nil
+	}
 	if err := r.prepareRecord(p, "failure", reason, step, p.FailedStep); err != nil {
 		return r.recoveryError("save rollback finalizing intent: %v", err)
 	}
