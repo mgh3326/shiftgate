@@ -376,7 +376,7 @@ hand-picked version.
 
 ### Following a release binary
 
-Use `binaries:` for an executable installed at a single file path.
+Use `binaries:` to install an executable at a file path or behind a stable symlink.
 `shiftgate follow shiftgate` checks the latest published GitHub release, its
 required commit statuses and the asset checksum before replacing the file.
 The version command must print the release tag on its own line. A
@@ -453,7 +453,40 @@ After a post-switch failure, Shiftgate restores the previous binary,
 restarts the unit and runs its readiness and health checks on a fresh timeout.
 Successful restoration holds the failed tag and returns exit 1. A failed
 rollback returns exit 3 and leaves an intent that `recover` can resume.
-The `stop`, `start`, `hooks.before_start` and `layout.symlink` keys are reserved.
+The `stop`, `start` and `hooks.before_start` keys are reserved.
+
+For versioned executables, set `layout.symlink` in place of `layout.file`.
+Use an existing, canonical, symlink-free `dir`, a basename template `name`
+containing `{sha8}` (the release commit prefix) and/or `{tag}`, and a
+basename `link`. The link points to a regular executable in the same
+directory. Shiftgate adopts the target by running the version command on
+it, then installs each release under its rendered name and switches the
+link atomically. Rollback points the link back to the previous target.
+Pruning retains the active target, the previous target, and the newest
+`keep` other regular files matching the name template, by modification time.
+
+```yaml
+binaries:
+  - name: panewire-hub
+    github: mgh3326/panewire
+    asset: "panewire_{tag}_linux_arm64"
+    require_status: [ci-ok, deploy-ok]
+    version: ["{candidate}", "--version"]
+    layout: {symlink: {dir: /home/opc/panewire-hub/bin, name: "panewire-{sha8}", link: panewire-current}}
+    keep: 3
+    unit: {name: panewire-hub.service, scope: system}
+    restart: ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "restart", "panewire-hub"]
+    hooks:
+      preflight:
+        - ["{candidate}", "catalog", "list"]
+        - ["{candidate}", "plan", "--grade", "B", "--t", "T2", "--role", "implementer", "--json"]
+      gate: ["/usr/local/bin/panewire", "hub", "restart-gate"]
+      ready: ["/usr/local/bin/panewire", "hub", "ready", "--timeout", "3m"]
+      health: ["/usr/bin/curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:9377/healthz"]
+      after_ready: ["/home/opc/panewire-hub/bin/postdeploy-errors.sh", "{tag}"]
+    health_window: {duration: 2m, interval: 5s}
+    timeout: 45m
+```
 
 ### Push-based CI over SSH (alternative)
 

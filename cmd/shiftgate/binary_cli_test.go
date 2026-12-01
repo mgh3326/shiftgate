@@ -341,3 +341,34 @@ func TestCLIBinarySymlinkLayout(t *testing.T) {
 		})
 	}
 }
+
+func TestCLIBinarySymlinkRejectsSymlinkDirectory(t *testing.T) {
+	c := binaryCLI(t, strings.Replace(binaryEntry, "file: /unused/tool",
+		`symlink: {dir: /unused/alias, name: "panewire-{sha8}", link: panewire-current}`, 1))
+	dir := filepath.Dir(c.config)
+	if err := os.Symlink(dir, filepath.Join(dir, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := c.run("status", "--json"); code != 78 || !strings.Contains(out, "dir contains a symlink") {
+		t.Fatalf("exit %d, want 78 for a symlink directory: %s", code, out)
+	}
+}
+
+func TestCLIBinarySymlinkREADMEExample(t *testing.T) {
+	readme, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, example, ok := strings.Cut(string(readme), "\n  - name: panewire-hub\n")
+	if !ok {
+		t.Fatal("missing panewire-hub YAML example")
+	}
+	example, _, ok = strings.Cut(example, "```")
+	if !ok {
+		t.Fatal("unterminated panewire-hub example")
+	}
+	entry := "\nbinaries:\n  - name: panewire-hub\n" + strings.ReplaceAll(example, "/home/opc/panewire-hub/bin", "/unused")
+	if code, out := binaryCLI(t, entry).run("status", "--json"); code != 0 || !strings.Contains(out, "panewire-hub") {
+		t.Fatalf("README example: exit %d, %s", code, out)
+	}
+}

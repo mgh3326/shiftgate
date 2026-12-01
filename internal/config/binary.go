@@ -56,18 +56,22 @@ func (l BinaryLayout) Validate() error {
 	if !filepath.IsAbs(s.Dir) || filepath.Clean(s.Dir) != s.Dir {
 		return fmt.Errorf("layout.symlink.dir must be absolute and clean")
 	}
-	if !ValidBinaryBasename(s.Link) || len(s.Link) > 200 {
-		return fmt.Errorf("layout.symlink.link must be a basename of at most 200 bytes")
+	if !ValidBinaryBasename(s.Link) {
+		return fmt.Errorf("layout.symlink.link must be a basename")
 	}
-	pattern, err := s.NamePattern()
+	matchesName, err := s.NameMatcher()
 	if err != nil {
 		return err
 	}
-	if pattern.MatchString(s.Link) {
+	if matchesName(s.Link) {
 		return fmt.Errorf("layout.symlink.link overlaps its versioned names")
 	}
-	if err := ValidateBinaryFile(l.Path()); err != nil {
+	resolved, err := filepath.EvalSymlinks(s.Dir)
+	if err != nil {
 		return fmt.Errorf("layout.symlink.dir: %w", err)
+	}
+	if resolved != s.Dir {
+		return fmt.Errorf("layout.symlink.dir contains a symlink: %q", s.Dir)
 	}
 	if info, err := os.Stat(s.Dir); err != nil || !info.IsDir() {
 		return fmt.Errorf("layout.symlink.dir must be an existing directory: %q", s.Dir)
@@ -83,29 +87,49 @@ func (s BinarySymlink) Render(tag, commit string) string {
 	return strings.NewReplacer("{tag}", tag, "{sha8}", commit[:min(8, len(commit))]).Replace(s.Name)
 }
 
-func (s BinarySymlink) NamePattern() (*regexp.Regexp, error) {
+func (s BinarySymlink) NameMatcher() (func(string) bool, error) {
 	tokens := binaryPlaceholderRE.FindAllStringIndex(s.Name, -1)
 	if !ValidBinaryBasename(s.Name) || len(tokens) == 0 {
 		return nil, fmt.Errorf("layout.symlink.name must be a basename containing {sha8} or {tag}")
 	}
 	var pattern strings.Builder
+	var placeholders []string
 	pattern.WriteString("^")
 	start := 0
 	for _, token := range tokens {
 		pattern.WriteString(regexp.QuoteMeta(s.Name[start:token[0]]))
-		switch placeholder := s.Name[token[0]:token[1]]; placeholder {
+		placeholder := s.Name[token[0]:token[1]]
+		switch placeholder {
 		case "{sha8}":
-			pattern.WriteString("[0-9a-fA-F]{8}")
+			pattern.WriteString("([0-9a-fA-F]{8})")
 		case "{tag}":
-			pattern.WriteString(`v[0-9]+\.[0-9]+\.[0-9]+`)
+			pattern.WriteString(`(v[0-9]+\.[0-9]+\.[0-9]+)`)
 		default:
 			return nil, fmt.Errorf("invalid layout.symlink.name placeholder %s", placeholder)
 		}
+		placeholders = append(placeholders, placeholder)
 		start = token[1]
 	}
 	pattern.WriteString(regexp.QuoteMeta(s.Name[start:]))
 	pattern.WriteString("$")
-	return regexp.Compile(pattern.String())
+	matcher, err := regexp.Compile(pattern.String())
+	if err != nil {
+		return nil, err
+	}
+	return func(name string) bool {
+		match := matcher.FindStringSubmatch(name)
+		if match == nil {
+			return false
+		}
+		values := make(map[string]string, 2)
+		for i, token := range placeholders {
+			if prior, ok := values[token]; ok && prior != match[i+1] {
+				return false
+			}
+			values[token] = match[i+1]
+		}
+		return true
+	}, nil
 }
 
 type BinaryUnit struct {
@@ -431,14 +455,17 @@ func BinaryWorkPrefix(path string) string {
 }
 
 var keptSuffixRE = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{8}$`)
-var workSuffixRE = regexp.MustCompile(`^[0-9a-f]{8}\.(backup|stage|restore|link)$`)
+var workSuffixRE = regexp.MustCompile(`^[0-9a-f]{8}\.(backup|stage|restore)$`)
+
+var symlinkWorkSuffixRE = regexp.MustCompile(`^[0-9a-f]{8}\.(stage|link)$`)
 
 func binaryPathReserved(path string, layout BinaryLayout) bool {
 	if s := layout.Symlink; s != nil && filepath.Dir(path) == s.Dir {
-		pattern, err := s.NamePattern()
-		if err == nil && pattern.MatchString(filepath.Base(path)) {
-			return true
-		}
+		matchesName, err := s.NameMatcher()
+		name := filepath.Base(path)
+		prefix := BinaryWorkPrefix(layout.Path())
+		return (err == nil && matchesName(name)) ||
+			(strings.HasPrefix(name, prefix) && symlinkWorkSuffixRE.MatchString(strings.TrimPrefix(name, prefix)))
 	}
 	return binarySidecarOf(path, layout.Path())
 }

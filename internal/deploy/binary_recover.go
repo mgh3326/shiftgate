@@ -29,10 +29,21 @@ func (r *binaryRun) recoverBinary(ctx context.Context) (*BinaryResult, error) {
 	p := r.cur.Pending
 	if p != nil {
 		if p.InstallPath != r.path {
-			return nil, r.recoveryError("layout.file changed since op %s (recorded %q, configured %q)", p.OpID, p.InstallPath, r.path)
+			layout := "layout.file"
+			if p.Target != "" {
+				layout = "layout.symlink"
+			}
+			return nil, r.recoveryError("%s changed since op %s (recorded %q, configured %q)", layout, p.OpID, p.InstallPath, r.path)
 		}
-		if err := config.ValidateBinaryFile(r.path); err != nil {
-			return nil, r.recoveryError("layout.file parent: %v", err)
+		if err := r.bin.Layout.Validate(); err != nil {
+			if r.bin.Layout.Symlink == nil {
+				return nil, r.recoveryError("layout.file parent: %v", err)
+			}
+			return nil, r.recoveryError("install layout: %v", err)
+		}
+		if (p.Target != "") != (r.bin.Layout.Symlink != nil) ||
+			(p.Target != "" && (!config.ValidBinaryBasename(p.Target) || p.Target == filepath.Base(r.path))) {
+			return nil, r.recoveryError("invalid target for saved install layout")
 		}
 		if id, err := hex.DecodeString(p.OpID); err != nil || len(id) != 8 {
 			return nil, r.recoveryError("invalid operation ID %q", p.OpID)
@@ -51,7 +62,8 @@ func (r *binaryRun) recoverBinary(ctx context.Context) (*BinaryResult, error) {
 	unitInProgress := p != nil && r.bin.Unit != nil
 	if p == nil {
 		canPrune := r.cur.LastOp != nil && r.cur.LastOp.Result == "success"
-		if len(r.cur.Kept) == 0 || (r.bin.Unit != nil && !canPrune) {
+		symlink := r.bin.Layout.Symlink != nil
+		if (len(r.cur.Kept) == 0 && !symlink) || ((r.bin.Unit != nil || symlink) && !canPrune) {
 			return r.result("idle", r.cur.InstalledTag, ""), nil
 		}
 	}
@@ -98,6 +110,9 @@ func (r *binaryRun) recoverBinary(ctx context.Context) (*BinaryResult, error) {
 	case state.BinaryStaging:
 		return nil, r.finishFailure(ctx, p, "interrupted", "7", "staging", errors.New("staging interrupted"))
 	case state.BinaryStarting:
+		if p.Target != "" {
+			return nil, r.recoverSymlinkSwitch(ctx, p)
+		}
 		if unitInProgress && p.SwitchComplete {
 			return nil, r.recoverUnitAfterSwitch(ctx, p)
 		}
@@ -141,6 +156,43 @@ func (r *binaryRun) recoverBinary(ctx context.Context) (*BinaryResult, error) {
 	default:
 		return nil, r.recoveryError("unknown phase %q", p.Phase)
 	}
+}
+
+func (r *binaryRun) recoverSymlinkSwitch(ctx context.Context, p *state.BinaryIntent) error {
+	name, err := r.linkTarget()
+	if err != nil {
+		return r.recoveryError("identify installed link: %v", err)
+	}
+	files := binaryFiles{path: r.path, dir: r.root}
+	previous := p.Previous != nil && r.targetPath(name) == p.Previous.Path
+	if name == p.Target && (!previous || p.SwitchComplete) {
+		sum, err := files.digest(r.targetPath(name))
+		if err != nil {
+			return r.recoveryError("identify installed target: %v", err)
+		}
+		if sum != p.Candidate.SHA256 {
+			return r.recoveryError("installed target failed checksum verification")
+		}
+		// The switch already happened. As in file layout, recover the
+		// interrupted operation by restoring the previous installation.
+		if r.bin.Unit != nil {
+			return r.recoverUnitAfterSwitch(ctx, p)
+		}
+		return r.restore(ctx, p, errors.New("interrupted after switch"))
+	}
+	if previous {
+		sum, err := files.digest(p.Previous.Path)
+		if err != nil {
+			return r.recoveryError("identify previous link target: %v", err)
+		}
+		if sum != p.Previous.SHA256 {
+			return r.recoveryError("previous link target failed checksum verification")
+		}
+	}
+	if previous || (p.Previous == nil && name == "") {
+		return r.finishFailure(ctx, p, "interrupted", "8", "switch", errors.New("switch interrupted"))
+	}
+	return r.recoveryError("installed link matches neither side of the switch")
 }
 
 func (r *binaryRun) recoverUnitAfterSwitch(ctx context.Context, p *state.BinaryIntent) error {
@@ -217,6 +269,9 @@ func (r *binaryRun) restore(ctx context.Context, p *state.BinaryIntent, cause er
 }
 
 func (r *binaryRun) restorePrevious(ctx context.Context, p *state.BinaryIntent) error {
+	if p.Target != "" {
+		return r.restoreLink(ctx, p)
+	}
 	files, err := openBinaryFiles(ctx, p.InstallPath, r.root)
 	if err != nil {
 		return err

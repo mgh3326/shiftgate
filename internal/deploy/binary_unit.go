@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -434,7 +435,17 @@ func (r *binaryRun) rewindUnitRollback(ctx context.Context, p *state.BinaryInten
 	if open == nil {
 		open = openBinaryFiles
 	}
-	files, err := open(ctx, p.InstallPath, r.root)
+	path := p.InstallPath
+	linkMatches := true
+	if p.Target != "" {
+		path = p.Previous.Path
+		target, err := r.linkTarget()
+		if err != nil {
+			return false, r.recoveryError("check restored link: %v", err)
+		}
+		linkMatches = target == filepath.Base(path)
+	}
+	files, err := open(ctx, path, r.root)
 	if err != nil {
 		return false, r.recoveryError("check restored binary: %v", err)
 	}
@@ -445,7 +456,7 @@ func (r *binaryRun) rewindUnitRollback(ctx context.Context, p *state.BinaryInten
 	if err := ctx.Err(); err != nil {
 		return false, r.recoveryError("check restored binary: %v", err)
 	}
-	if matches {
+	if matches && linkMatches {
 		return false, nil
 	}
 	p.RollbackStep, p.RestartDone, p.RollbackPID = unitRestore, false, 0
@@ -462,6 +473,9 @@ func (r *binaryRun) finishUnitRollback(ctx context.Context, p *state.BinaryInten
 	}
 	reason := r.holdUnitFailure(p)
 	r.rememberBackup(p)
+	if p.Target != "" {
+		r.cur.InstalledTarget = filepath.Base(p.Previous.Path)
+	}
 	r.cur.Install(*p.Previous)
 	p.Phase = state.BinaryRollbackFinalizing
 	_, step := unitForwardFailure(p.FailedStep)

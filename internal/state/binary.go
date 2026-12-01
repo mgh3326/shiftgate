@@ -66,6 +66,8 @@ type BinaryIntent struct {
 	Tag            string       `json:"tag"`
 	Phase          BinaryPhase  `json:"phase"`
 	InstallPath    string       `json:"install_path"`
+	Target         string       `json:"target,omitempty"`
+	LinkWork       *BinaryWork  `json:"link_work,omitempty"`
 	CreatedTarget  bool         `json:"created_target"`
 	Staged         *BinaryWork  `json:"staged,omitempty"`
 	StagedComplete bool         `json:"staged_complete"`
@@ -97,6 +99,7 @@ type BinaryOp struct {
 
 type BinaryState struct {
 	Kind            string          `json:"kind"`
+	InstalledTarget string          `json:"installed_target,omitempty"`
 	InstalledTag    string          `json:"installed_tag"`
 	InstalledAsset  *string         `json:"installed_asset"`
 	InstalledSHA256 string          `json:"installed_sha256"`
