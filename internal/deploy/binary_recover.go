@@ -24,6 +24,16 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 		return nil, err
 	}
 	defer lock.Unlock()
+	defer r.unlockHost()
+	result, err := r.recoverBinary(ctx)
+	if r.bin.Unit != nil {
+		r.deliverPendingBinaryRecords(ctx)
+	}
+	return result, err
+}
+
+func (r *binaryRun) recoverBinary(ctx context.Context) (*BinaryResult, error) {
+	name := r.bin.Name
 	p := r.cur.Pending
 	if p != nil {
 		if p.InstallPath != r.path {
@@ -36,15 +46,17 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 			return nil, r.recoveryError("invalid operation ID %q", p.OpID)
 		}
 	}
-	pendingOp := ""
-	if p != nil && (!p.RecordHandled || (p.ForwardRecord != nil && !p.ForwardRecord.Handled)) {
-		pendingOp = p.OpID
-	}
-	// Defer record retries until we know whether a starting unit switched.
-	unitInProgress := p != nil && r.bin.Unit != nil && (p.Phase == state.BinaryStarting || p.Phase == state.BinaryVerifying)
-	if !unitInProgress {
+	if r.bin.Unit == nil {
+		if p != nil && p.Phase == state.BinaryRollingBack && (p.RollbackRecordsJournaled || p.FailedStep != "") {
+			return nil, r.recoveryError("saved rollback step %s requires unit", p.RollbackStep)
+		}
+		pendingOp := ""
+		if p != nil && !p.RecordHandled {
+			pendingOp = p.OpID
+		}
 		r.retryRecords(ctx, name, pendingOp, r)
 	}
+	unitInProgress := p != nil && r.bin.Unit != nil
 	if p == nil && len(r.cur.Kept) == 0 {
 		return r.result("idle", r.cur.InstalledTag, ""), nil
 	}
@@ -52,7 +64,6 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 	if err != nil {
 		return nil, lockErr(err)
 	}
-	defer host.Unlock()
 	r.host = host
 	if err := r.openInstallDir(); err != nil {
 		return nil, r.recoveryError("%v", err)
@@ -105,9 +116,6 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 			return nil, r.recoverUnitAfterSwitch(ctx, p)
 		}
 		if (p.Previous == nil && sum == "") || (p.Previous != nil && sum == p.Previous.SHA256) {
-			if unitInProgress {
-				r.retryRecords(ctx, name, pendingOp, r)
-			}
 			return nil, r.finishFailure(ctx, p, "interrupted", "8", "switch", errors.New("switch interrupted"))
 		}
 		if sum != p.Candidate.SHA256 {

@@ -90,8 +90,16 @@ type BinaryIntent struct {
 	Previous       *BinaryRelease  `json:"previous,omitempty"`
 
 	// The failed step can differ from the next step that recover runs.
-	RollbackFailedStep string             `json:"rollback_failed_step,omitempty"`
-	ForwardRecord      *BinarySavedRecord `json:"forward_record,omitempty"`
+	RollbackFailedStep       string             `json:"rollback_failed_step,omitempty"`
+	ForwardRecord            *BinarySavedRecord `json:"forward_record,omitempty"`
+	RollbackRecordsJournaled bool               `json:"rollback_records_journaled,omitempty"`
+}
+
+type BinaryPendingRecord struct {
+	OpID    string          `json:"op_id"`
+	Step    string          `json:"step"`
+	SHA256  string          `json:"sha256"`
+	Payload json.RawMessage `json:"payload"`
 }
 
 type BinaryOp struct {
@@ -103,17 +111,18 @@ type BinaryOp struct {
 }
 
 type BinaryState struct {
-	Kind            string          `json:"kind"`
-	InstalledTag    string          `json:"installed_tag"`
-	InstalledAsset  *string         `json:"installed_asset"`
-	InstalledSHA256 string          `json:"installed_sha256"`
-	InstalledCommit *string         `json:"installed_commit"`
-	Kept            []BinaryRelease `json:"kept"`
-	Hold            *BinaryHold     `json:"hold"`
-	ManualHold      *ManualHold     `json:"manual_hold"`
-	Gate            *BinaryGate     `json:"gate"`
-	Pending         *BinaryIntent   `json:"pending"`
-	LastOp          *BinaryOp       `json:"last_op,omitempty"`
+	Kind            string                `json:"kind"`
+	InstalledTag    string                `json:"installed_tag"`
+	InstalledAsset  *string               `json:"installed_asset"`
+	InstalledSHA256 string                `json:"installed_sha256"`
+	InstalledCommit *string               `json:"installed_commit"`
+	Kept            []BinaryRelease       `json:"kept"`
+	Hold            *BinaryHold           `json:"hold"`
+	ManualHold      *ManualHold           `json:"manual_hold"`
+	Gate            *BinaryGate           `json:"gate"`
+	Pending         *BinaryIntent         `json:"pending"`
+	LastOp          *BinaryOp             `json:"last_op,omitempty"`
+	PendingRecords  []BinaryPendingRecord `json:"pending_records,omitempty"`
 }
 
 func (s *BinaryState) Installed(path string) *BinaryRelease {

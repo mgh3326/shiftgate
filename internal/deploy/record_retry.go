@@ -67,6 +67,79 @@ func (g *Gate) deliverOrKeepRecordAfterError(ctx context.Context, service, opID 
 	return state.WriteFileAtomic(path, payload, 0o600)
 }
 
+func (r *binaryRun) addPendingBinaryRecord(opID, step string, payload []byte) {
+	if len(payload) == 0 {
+		return
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256(payload))
+	for _, entry := range r.cur.PendingRecords {
+		if entry.OpID == opID && entry.Step == step && entry.SHA256 == digest {
+			return
+		}
+	}
+	r.cur.PendingRecords = append(r.cur.PendingRecords, state.BinaryPendingRecord{
+		OpID: opID, Step: step, SHA256: digest, Payload: payload,
+	})
+}
+
+// deliverPendingBinaryRecords runs only after the service command returns.
+// Reload committed state rather than publishing any failed in-memory write.
+func (r *binaryRun) deliverPendingBinaryRecords(ctx context.Context) {
+	if r.Cfg.Record == nil || bool(r.bin.Record) {
+		return
+	}
+	cur, err := r.Store.LoadBinary(r.bin.Name)
+	if errors.Is(err, state.ErrNoState) {
+		return
+	}
+	if err != nil {
+		r.logf("%s: load pending binary records: %v", r.bin.Name, err)
+		return
+	}
+	r.cur = cur
+	ctx = context.WithoutCancel(ctx)
+	pendingOp := ""
+	if p := cur.Pending; p != nil && (!p.RecordHandled || (p.ForwardRecord != nil && !p.ForwardRecord.Handled)) {
+		pendingOp = p.OpID
+	}
+	r.retryRecords(ctx, r.bin.Name, pendingOp, r)
+	remaining := cur.PendingRecords[:0]
+	for _, entry := range cur.PendingRecords {
+		if err := r.deliverPendingBinaryRecord(ctx, entry); err != nil {
+			r.logf("%s: retain pending record %s/%s: %v", r.bin.Name, entry.OpID, entry.Step, err)
+			remaining = append(remaining, entry)
+		}
+	}
+	if len(remaining) != len(cur.PendingRecords) {
+		cur.PendingRecords = remaining
+		if err := r.save(); err != nil {
+			r.logf("%s: save delivered binary records: %v", r.bin.Name, err)
+		}
+	}
+}
+
+func (r *binaryRun) deliverPendingBinaryRecord(ctx context.Context, entry state.BinaryPendingRecord) error {
+	if id, err := hex.DecodeString(entry.OpID); err != nil || len(id) != 8 {
+		return fmt.Errorf("invalid pending record operation ID %q", entry.OpID)
+	}
+	if err := runRecordHook(ctx, r.Cfg.Record, entry.Payload, r); err != nil {
+		return r.deliverOrKeepRecordAfterError(ctx, r.bin.Name, entry.OpID, entry.Payload, err, r)
+	}
+	// A crash after publishing a queue file can leave the same bytes in
+	// both places. The hook succeeded, so remove any matching queued copy.
+	dir := r.recordDir(r.bin.Name)
+	digest := fmt.Sprintf("%x", sha256.Sum256(entry.Payload))
+	for _, stem := range []string{entry.OpID, entry.OpID + "." + digest[:8], entry.OpID + "." + digest} {
+		path := filepath.Join(dir, stem+".json")
+		if payload, err := os.ReadFile(path); err == nil && bytes.Equal(payload, entry.Payload) {
+			if err := removeSyncedFile(path); err != nil {
+				r.logf("%s: remove delivered binary record %s: %v", r.bin.Name, entry.OpID, err)
+			}
+		}
+	}
+	return nil
+}
+
 func (g *Gate) retryRecords(ctx context.Context, service, pendingOp string, run *binaryRun) {
 	if g.Cfg.Record == nil || g.recordsDisabled(service) {
 		return
@@ -263,6 +336,13 @@ func (g *Gate) retryRecord(ctx context.Context, path string, run *binaryRun, pen
 	payload, err := os.ReadFile(path)
 	if err != nil {
 		return err
+	}
+	if run != nil {
+		for _, entry := range run.cur.PendingRecords {
+			if isPendingRecord(filepath.Base(path), entry.OpID) && bytes.Equal(payload, entry.Payload) {
+				return nil
+			}
+		}
 	}
 	if pending != nil {
 		// The intent may own two payloads for the same op. Other records

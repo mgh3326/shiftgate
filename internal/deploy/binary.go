@@ -172,10 +172,29 @@ func (g *Gate) runBinary(ctx context.Context, name, op, tag string) (*BinaryResu
 		return nil, err
 	}
 	defer lock.Unlock()
+	defer r.unlockHost()
+	result, err := r.runBinary(ctx, op, tag)
+	if r.bin.Unit != nil {
+		r.deliverPendingBinaryRecords(ctx)
+	}
+	return result, err
+}
+
+func (r *binaryRun) unlockHost() {
+	if r.host != nil {
+		r.host.Unlock()
+	}
+}
+
+func (r *binaryRun) runBinary(ctx context.Context, op, tag string) (*BinaryResult, error) {
+	name := r.bin.Name
+	var err error
 	if p := r.cur.Pending; p != nil {
 		return nil, r.recoveryError("unfinished %s (op %s, phase %s)", p.Op, p.OpID, p.Phase)
 	}
-	r.retryRecords(ctx, name, "", r)
+	if r.bin.Unit == nil {
+		r.retryRecords(ctx, name, "", r)
+	}
 	if hold := r.cur.ManualHold; op == "follow" && hold != nil {
 		return r.result(FollowHeld, "", "manual: "+hold.Reason), nil
 	}
@@ -247,7 +266,6 @@ func (g *Gate) runBinary(ctx context.Context, name, op, tag string) (*BinaryResu
 		r.removeDownload(p)
 		return nil, lockErr(err)
 	}
-	defer host.Unlock()
 	r.host = host
 	for _, argv := range r.bin.Hooks.Preflight {
 		if rc := r.hook(ctx, p, "forward", "preflight", argv, 0); rc != 0 {
@@ -521,34 +539,45 @@ func (r *binaryRun) recoveryError(format string, args ...any) error {
 
 func (r *binaryRun) prepareRecord(p *state.BinaryIntent, outcome, reason, step, stepName string) error {
 	r.cur.LastOp = &state.BinaryOp{OpID: p.OpID, Op: p.Op, Tag: p.Tag, Result: outcome, Reason: reason}
-	if r.Cfg.Record != nil && !bool(r.bin.Record) && len(p.Record) == 0 {
-		record := deployRecord{
-			Schema: "deploy-record/v0", Service: r.bin.Name, Target: r.Cfg.Record.Target,
-			DeployedAt: r.now().Format(time.RFC3339Nano), Source: fmt.Sprintf("shiftgate %s op %s", p.Op, p.OpID),
-			HeadSHA: p.Candidate.Commit, Release: &p.Tag, IncludedPRs: []string{}, Result: outcome,
-		}
-		if ref := releaseRef(&p.Candidate); ref != nil {
-			record.DeployedRef = *ref
-		} else {
-			// A rollback can install an adopted kept file with only
-			// local provenance. Name that file rather than a GitHub asset.
-			record.DeployedRef = filepath.Base(p.Candidate.Path) + "@sha256:" + p.Candidate.SHA256
-		}
-		record.PreviousRef = releaseRef(p.Previous)
-		if record.PreviousRef == nil && p.Previous != nil {
-			ref := "local:" + filepath.Base(p.Previous.Path) + "@sha256:" + p.Previous.SHA256
-			record.PreviousRef = &ref
-		}
-		if outcome == "failure" {
-			record.FailedStep, record.FailedStepName = &step, &stepName
-		}
-		payload, err := json.Marshal(record)
+	if len(p.Record) == 0 {
+		payload, err := r.binaryRecordPayload(p, outcome, step, stepName)
 		if err != nil {
 			return err
 		}
-		p.Record = payload
+		if r.bin.Unit == nil {
+			p.Record = payload
+		} else {
+			r.addPendingBinaryRecord(p.OpID, outcome+"/"+stepName, payload)
+		}
 	}
 	return r.saveIntent(p)
+}
+
+func (r *binaryRun) binaryRecordPayload(p *state.BinaryIntent, outcome, step, stepName string) (json.RawMessage, error) {
+	if r.Cfg.Record == nil || bool(r.bin.Record) {
+		return nil, nil
+	}
+	record := deployRecord{
+		Schema: "deploy-record/v0", Service: r.bin.Name, Target: r.Cfg.Record.Target,
+		DeployedAt: r.now().Format(time.RFC3339Nano), Source: fmt.Sprintf("shiftgate %s op %s", p.Op, p.OpID),
+		HeadSHA: p.Candidate.Commit, Release: &p.Tag, IncludedPRs: []string{}, Result: outcome,
+	}
+	if ref := releaseRef(&p.Candidate); ref != nil {
+		record.DeployedRef = *ref
+	} else {
+		// A rollback can install an adopted kept file with only
+		// local provenance. Name that file rather than a GitHub asset.
+		record.DeployedRef = filepath.Base(p.Candidate.Path) + "@sha256:" + p.Candidate.SHA256
+	}
+	record.PreviousRef = releaseRef(p.Previous)
+	if record.PreviousRef == nil && p.Previous != nil {
+		ref := "local:" + filepath.Base(p.Previous.Path) + "@sha256:" + p.Previous.SHA256
+		record.PreviousRef = &ref
+	}
+	if outcome == "failure" {
+		record.FailedStep, record.FailedStepName = &step, &stepName
+	}
+	return json.Marshal(record)
 }
 
 func releaseRef(release *state.BinaryRelease) *string {
@@ -580,7 +609,10 @@ func (r *binaryRun) finish(ctx context.Context, p *state.BinaryIntent) error {
 	}
 	r.removeDownload(p)
 	if !p.RecordHandled {
-		if err := r.deliverOrKeepRecord(context.WithoutCancel(ctx), r.bin.Name, p.OpID, p.Record, r); err != nil {
+		if r.bin.Unit != nil {
+			// Migrate records saved in finalizing intents by an older build.
+			r.addPendingBinaryRecord(p.OpID, "finalizing", p.Record)
+		} else if err := r.deliverOrKeepRecord(context.WithoutCancel(ctx), r.bin.Name, p.OpID, p.Record, r); err != nil {
 			return r.recoveryError("persist failed record delivery: %v", err)
 		}
 	}
