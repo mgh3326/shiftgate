@@ -148,12 +148,21 @@ func (r *binaryRun) startFailureBeforeSwitch(ctx context.Context, p *state.Binar
 	if err := r.saveIntent(p); err != nil {
 		return err
 	}
-	return r.resumeRollback(ctx, p)
-}
-
-func (r *binaryRun) restore(ctx context.Context, p *state.BinaryIntent, reason, step, name string, cause error) error {
-	if err := r.syncInstallDir(); err != nil {
-		return r.recoveryError("sync install directory before rollback: %v", err)
+	if err := r.restorePrevious(ctx, p); err != nil {
+		r.cur.Hold = &state.BinaryHold{Tag: p.Tag, Reason: "start_failed", At: r.now()}
+		if saveErr := r.prepareRecord(p, "failure", "rollback_restore", "rollback_restore", "restore"); saveErr != nil {
+			return r.recoveryError("restore failed (%v); save failure: %v", err, saveErr)
+		}
+		if !p.RecordHandled {
+			if saveErr := r.deliverOrKeepRecord(context.WithoutCancel(ctx), r.bin.Name, p.OpID, p.Record); saveErr != nil {
+				return r.recoveryError("restore failed (%v); persist failed record delivery: %v", err, saveErr)
+			}
+			p.RecordHandled = true
+			if saveErr := r.saveIntent(p); saveErr != nil {
+				return saveErr
+			}
+		}
+		return r.recoveryError("rollback_restore: %v", err)
 	}
 	// Retain the promoted inode before reserving a restore work file.
 	p.StagedComplete = false
