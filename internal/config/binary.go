@@ -31,7 +31,81 @@ type Binary struct {
 }
 
 type BinaryLayout struct {
-	File string `yaml:"file"`
+	File    string         `yaml:"file"`
+	Symlink *BinarySymlink `yaml:"symlink"`
+}
+
+type BinarySymlink struct {
+	Dir  string `yaml:"dir"`
+	Name string `yaml:"name"`
+	Link string `yaml:"link"`
+}
+
+func (l BinaryLayout) Path() string {
+	if l.Symlink != nil {
+		return filepath.Join(l.Symlink.Dir, l.Symlink.Link)
+	}
+	return l.File
+}
+
+func (l BinaryLayout) Validate() error {
+	if l.Symlink == nil {
+		return ValidateBinaryFile(l.File)
+	}
+	s := l.Symlink
+	if !filepath.IsAbs(s.Dir) || filepath.Clean(s.Dir) != s.Dir {
+		return fmt.Errorf("layout.symlink.dir must be absolute and clean")
+	}
+	if !ValidBinaryBasename(s.Link) || len(s.Link) > 200 {
+		return fmt.Errorf("layout.symlink.link must be a basename of at most 200 bytes")
+	}
+	pattern, err := s.NamePattern()
+	if err != nil {
+		return err
+	}
+	if pattern.MatchString(s.Link) {
+		return fmt.Errorf("layout.symlink.link overlaps its versioned names")
+	}
+	if err := ValidateBinaryFile(l.Path()); err != nil {
+		return fmt.Errorf("layout.symlink.dir: %w", err)
+	}
+	if info, err := os.Stat(s.Dir); err != nil || !info.IsDir() {
+		return fmt.Errorf("layout.symlink.dir must be an existing directory: %q", s.Dir)
+	}
+	return nil
+}
+
+func ValidBinaryBasename(name string) bool {
+	return filepath.IsLocal(name) && filepath.Base(name) == name && !strings.ContainsRune(name, 0)
+}
+
+func (s BinarySymlink) Render(tag, commit string) string {
+	return strings.NewReplacer("{tag}", tag, "{sha8}", commit[:min(8, len(commit))]).Replace(s.Name)
+}
+
+func (s BinarySymlink) NamePattern() (*regexp.Regexp, error) {
+	tokens := binaryPlaceholderRE.FindAllStringIndex(s.Name, -1)
+	if !ValidBinaryBasename(s.Name) || len(tokens) == 0 {
+		return nil, fmt.Errorf("layout.symlink.name must be a basename containing {sha8} or {tag}")
+	}
+	var pattern strings.Builder
+	pattern.WriteString("^")
+	start := 0
+	for _, token := range tokens {
+		pattern.WriteString(regexp.QuoteMeta(s.Name[start:token[0]]))
+		switch placeholder := s.Name[token[0]:token[1]]; placeholder {
+		case "{sha8}":
+			pattern.WriteString("[0-9a-fA-F]{8}")
+		case "{tag}":
+			pattern.WriteString(`v[0-9]+\.[0-9]+\.[0-9]+`)
+		default:
+			return nil, fmt.Errorf("invalid layout.symlink.name placeholder %s", placeholder)
+		}
+		start = token[1]
+	}
+	pattern.WriteString(regexp.QuoteMeta(s.Name[start:]))
+	pattern.WriteString("$")
+	return regexp.Compile(pattern.String())
 }
 
 type BinaryUnit struct {
@@ -136,14 +210,31 @@ func validateBinaryKey(name string, value *yaml.Node) error {
 		if layout.Kind != yaml.MappingNode {
 			return nil
 		}
+		var file, symlink bool
 		for i := 0; i < len(layout.Content); i += 2 {
 			key := layout.Content[i]
 			switch key.Value {
 			case "file":
+				file = true
 			case "symlink":
-				return fmt.Errorf("line %d: layout.symlink is not supported yet", key.Line)
+				symlink = true
+				if err := binaryMapping(layout.Content[i+1], "layout.symlink", "", "dir", "name", "link"); err != nil {
+					return err
+				}
 			default:
 				return fmt.Errorf("line %d: unknown binary layout key %q", key.Line, key.Value)
+			}
+		}
+		if file == symlink {
+			return fmt.Errorf("layout must specify exactly one of file or symlink")
+		}
+		if symlink {
+			var layout BinaryLayout
+			if err := value.Decode(&layout); err != nil {
+				return err
+			}
+			if layout.Symlink == nil {
+				return fmt.Errorf("layout.symlink: null is not supported yet; specify dir, name and link")
 			}
 		}
 		return nil
@@ -213,7 +304,7 @@ func (b *Binary) validate(bad func(string, ...any)) {
 			bad("%s: require_status context %q must match %s", where, name, followContextRE)
 		}
 	}
-	if err := ValidateBinaryFile(b.Layout.File); err != nil {
+	if err := b.Layout.Validate(); err != nil {
 		bad("%s: %v", where, err)
 	}
 	if len(b.Version) == 0 || !filepath.IsAbs(strings.ReplaceAll(b.Version[0], "{candidate}", "/candidate")) {
@@ -299,10 +390,10 @@ func (b *Binary) validateLifecycle(where string, bad func(string, ...any)) {
 // Reserve each binary's install, staging, and versioned backup names.
 func validateBinaryPaths(binaries []*Binary, bad func(string, ...any)) {
 	for i, a := range binaries {
-		x := filepath.Clean(a.Layout.File)
+		x := filepath.Clean(a.Layout.Path())
 		for _, b := range binaries[:i] {
-			y := filepath.Clean(b.Layout.File)
-			if x == y || binarySidecarOf(x, y) || binarySidecarOf(y, x) {
+			y := filepath.Clean(b.Layout.Path())
+			if x == y || binaryPathReserved(x, b.Layout) || binaryPathReserved(y, a.Layout) {
 				bad("overlapping binary paths: %s (%s) and %s (%s)", a.Name, x, b.Name, y)
 			}
 		}
@@ -340,7 +431,17 @@ func BinaryWorkPrefix(path string) string {
 }
 
 var keptSuffixRE = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{8}$`)
-var workSuffixRE = regexp.MustCompile(`^[0-9a-f]{8}\.(backup|stage|restore)$`)
+var workSuffixRE = regexp.MustCompile(`^[0-9a-f]{8}\.(backup|stage|restore|link)$`)
+
+func binaryPathReserved(path string, layout BinaryLayout) bool {
+	if s := layout.Symlink; s != nil && filepath.Dir(path) == s.Dir {
+		pattern, err := s.NamePattern()
+		if err == nil && pattern.MatchString(filepath.Base(path)) {
+			return true
+		}
+	}
+	return binarySidecarOf(path, layout.Path())
+}
 
 func binarySidecarOf(path, installed string) bool {
 	if suffix, ok := strings.CutPrefix(path, installed+".prev-"); ok && keptSuffixRE.MatchString(suffix) {

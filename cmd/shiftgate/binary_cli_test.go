@@ -316,3 +316,28 @@ func TestCLIBinaryRequiresCanonicalInstallPath(t *testing.T) {
 		})
 	}
 }
+
+func TestCLIBinarySymlinkLayout(t *testing.T) {
+	const valid = `symlink: {dir: /unused, name: "panewire-{sha8}", link: panewire-current}`
+	for _, tc := range []struct {
+		name, layout string
+		code         int
+	}{
+		{"valid", valid, 0},
+		{"tag template", strings.Replace(valid, "{sha8}", "{tag}", 1), 0},
+		{"both", "file: /unused/tool, " + valid, 78},
+		{"no placeholder", strings.Replace(valid, "-{sha8}", "", 1), 78},
+		{"name with slash", strings.Replace(valid, "panewire-", "bin/panewire-", 1), 78},
+		{"relative dir", strings.Replace(valid, "/unused", "bin", 1), 78},
+		{"unclean dir", strings.Replace(valid, "/unused", "/unused/../unused", 1), 78},
+		{"link with slash", strings.Replace(valid, "panewire-current", "bin/current", 1), 78},
+		{"neither", "", 78},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := strings.Replace(binaryEntry, "file: /unused/tool", tc.layout, 1)
+			if code, out := binaryCLI(t, entry).run("status", "--json"); code != tc.code {
+				t.Fatalf("exit %d, want %d: %s", code, tc.code, out)
+			}
+		})
+	}
+}
