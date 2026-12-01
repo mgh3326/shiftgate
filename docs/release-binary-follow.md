@@ -104,7 +104,7 @@ binaries:
 
 Hooks are argv, run directly (no shell). Placeholders: `{candidate}` (the
 downloaded file), `{path}` (the installed path), `{tag}`, `{previous_tag}`,
-`{sha8}`/`{sha12}` (tag commit), `{unit}` (the unit name) for `ready`, and `{pid}` for `health`: the MainPID shiftgate pins before `ready` and checks again after it and through the window.
+`{sha8}`/`{sha12}` (tag commit), `{op_id}` (the intent's operation id, stable across replay and `recover`), `{phase}` (`forward`, or `rollback` in step 10), `{unit}` (the unit name) for `ready`, and `{pid}` for `health`: the MainPID shiftgate pins before `ready` and checks again after it and through the window.
 
 | hook | step | rc 0 | rc 3 | other rc |
 |---|---|---|---|---|
