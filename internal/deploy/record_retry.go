@@ -72,48 +72,54 @@ func (r *binaryRun) addPendingBinaryRecord(opID, step string, payload []byte) {
 		return
 	}
 	digest := fmt.Sprintf("%x", sha256.Sum256(payload))
-	for _, entry := range r.cur.PendingRecords {
-		if entry.OpID == opID && entry.Step == step && entry.SHA256 == digest {
-			return
-		}
-	}
-	r.cur.PendingRecords = append(r.cur.PendingRecords, state.BinaryPendingRecord{
+	r.addedRecords = append(r.addedRecords, state.BinaryPendingRecord{
 		OpID: opID, Step: step, SHA256: digest, Payload: payload,
 	})
 }
 
 // deliverPendingBinaryRecords runs only after the service command returns.
 // Reload committed state rather than publishing any failed in-memory write.
-func (r *binaryRun) deliverPendingBinaryRecords(ctx context.Context) {
-	if r.Cfg.Record == nil || bool(r.bin.Record) {
+func (g *Gate) deliverPendingBinaryRecords(ctx context.Context, name string) {
+	if g.Cfg.Record == nil || g.recordsDisabled(name) {
 		return
 	}
-	cur, err := r.Store.LoadBinary(r.bin.Name)
+	lock, err := g.Store.LockBinaryRecordDrain(name)
+	if errors.Is(err, state.ErrLocked) {
+		return // Another delivery pass owns the backlog.
+	}
+	if err != nil {
+		g.logf("%s: lock pending binary records: %v", name, err)
+		return
+	}
+	defer lock.Unlock()
+	cur, err := g.Store.LoadBinary(name)
 	if errors.Is(err, state.ErrNoState) {
 		return
 	}
 	if err != nil {
-		r.logf("%s: load pending binary records: %v", r.bin.Name, err)
+		g.logf("%s: load pending binary records: %v", name, err)
 		return
 	}
-	r.cur = cur
+	// This snapshot is for delivery and filtering only. The acknowledgement
+	// below always reads the latest state before removing delivered entries.
+	r := &binaryRun{Gate: g, bin: g.Cfg.Binary(name), cur: cur}
 	ctx = context.WithoutCancel(ctx)
 	pendingOp := ""
 	if p := cur.Pending; p != nil && (!p.RecordHandled || (p.ForwardRecord != nil && !p.ForwardRecord.Handled)) {
 		pendingOp = p.OpID
 	}
-	r.retryRecords(ctx, r.bin.Name, pendingOp, r)
-	remaining := cur.PendingRecords[:0]
+	g.retryRecords(ctx, name, pendingOp, r)
+	var delivered []state.BinaryPendingRecord
 	for _, entry := range cur.PendingRecords {
 		if err := r.deliverPendingBinaryRecord(ctx, entry); err != nil {
-			r.logf("%s: retain pending record %s/%s: %v", r.bin.Name, entry.OpID, entry.Step, err)
-			remaining = append(remaining, entry)
+			g.logf("%s: retain pending record %s/%s: %v", name, entry.OpID, entry.Step, err)
+		} else {
+			delivered = append(delivered, entry)
 		}
 	}
-	if len(remaining) != len(cur.PendingRecords) {
-		cur.PendingRecords = remaining
-		if err := r.save(); err != nil {
-			r.logf("%s: save delivered binary records: %v", r.bin.Name, err)
+	if len(delivered) != 0 {
+		if err := g.Store.AcknowledgeBinaryRecords(name, delivered); err != nil {
+			g.logf("%s: save delivered binary records: %v", name, err)
 		}
 	}
 }
@@ -122,7 +128,7 @@ func (r *binaryRun) deliverPendingBinaryRecord(ctx context.Context, entry state.
 	if id, err := hex.DecodeString(entry.OpID); err != nil || len(id) != 8 {
 		return fmt.Errorf("invalid pending record operation ID %q", entry.OpID)
 	}
-	if err := runRecordHook(ctx, r.Cfg.Record, entry.Payload, r); err != nil {
+	if err := runRecordCommand(ctx, r.Cfg.Record, entry.Payload); err != nil {
 		return r.deliverOrKeepRecordAfterError(ctx, r.bin.Name, entry.OpID, entry.Payload, err, r)
 	}
 	// A crash after publishing a queue file can leave the same bytes in

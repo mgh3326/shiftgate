@@ -19,17 +19,9 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 			return nil, fail(CodeRecovery, "%s: state_dir must be provisioned for binaries: %s", name, g.Store.Dir)
 		}
 	}
-	r, lock, err := g.beginBinary(name)
-	if err != nil {
-		return nil, err
-	}
-	defer lock.Unlock()
-	defer r.unlockHost()
-	result, err := r.recoverBinary(ctx)
-	if r.bin.Unit != nil {
-		r.deliverPendingBinaryRecords(ctx)
-	}
-	return result, err
+	return g.runLockedBinary(ctx, name, func(r *binaryRun) (*BinaryResult, error) {
+		return r.recoverBinary(ctx)
+	})
 }
 
 func (r *binaryRun) recoverBinary(ctx context.Context) (*BinaryResult, error) {
@@ -57,8 +49,11 @@ func (r *binaryRun) recoverBinary(ctx context.Context) (*BinaryResult, error) {
 		r.retryRecords(ctx, name, pendingOp, r)
 	}
 	unitInProgress := p != nil && r.bin.Unit != nil
-	if p == nil && len(r.cur.Kept) == 0 {
-		return r.result("idle", r.cur.InstalledTag, ""), nil
+	if p == nil {
+		canPrune := r.cur.LastOp != nil && r.cur.LastOp.Result == "success"
+		if len(r.cur.Kept) == 0 || (r.bin.Unit != nil && !canPrune) {
+			return r.result("idle", r.cur.InstalledTag, ""), nil
+		}
 	}
 	host, err := r.Store.LockHost(true, r.hostWait())
 	if err != nil {

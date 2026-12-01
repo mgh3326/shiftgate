@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
+	"syscall"
 	"time"
 
 	"github.com/mgh3326/shiftgate/internal/config"
@@ -170,7 +173,75 @@ func (st Store) LoadBinary(name string) (*BinaryState, error) {
 	return &s, nil
 }
 
+// LockBinaryRecordDrain serializes deliveries for one binary. Service
+// transitions never take this lock.
+func (st Store) LockBinaryRecordDrain(name string) (*Lock, error) {
+	return flock(filepath.Join(st.serviceDir(name), "records.lock"), syscall.LOCK_EX)
+}
+
+func (st Store) lockBinaryStateWrite(name string) (*Lock, error) {
+	if err := os.Mkdir(st.serviceDir(name), 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, err
+	}
+	return lockWait(filepath.Join(st.serviceDir(name), "state-write.lock"), syscall.LOCK_EX, 30*time.Second)
+}
+
 func (st Store) SaveBinary(name string, s *BinaryState) error {
+	lock, err := st.lockBinaryStateWrite(name)
+	if err != nil {
+		return err
+	}
+	defer lock.Unlock()
+	return st.writeBinary(name, s)
+}
+
+// SaveBinaryTransition writes service state with the latest record list.
+// The caller owns the service lock. A concurrent record acknowledgement
+// may only change PendingRecords, which are merged under the write lock.
+func (st Store) SaveBinaryTransition(name string, s *BinaryState, added []BinaryPendingRecord) error {
+	lock, err := st.lockBinaryStateWrite(name)
+	if err != nil {
+		return err
+	}
+	defer lock.Unlock()
+	latest, err := st.LoadBinary(name)
+	switch {
+	case err == nil:
+		s.PendingRecords = latest.PendingRecords
+	case errors.Is(err, ErrNoState):
+		s.PendingRecords = nil
+	default:
+		return err
+	}
+	for _, entry := range added {
+		if !slices.ContainsFunc(s.PendingRecords, entry.sameKey) {
+			s.PendingRecords = append(s.PendingRecords, entry)
+		}
+	}
+	return st.writeBinary(name, s)
+}
+
+func (st Store) AcknowledgeBinaryRecords(name string, delivered []BinaryPendingRecord) error {
+	lock, err := st.lockBinaryStateWrite(name)
+	if err != nil {
+		return err
+	}
+	defer lock.Unlock()
+	latest, err := st.LoadBinary(name)
+	if err != nil {
+		return err
+	}
+	latest.PendingRecords = slices.DeleteFunc(latest.PendingRecords, func(entry BinaryPendingRecord) bool {
+		return slices.ContainsFunc(delivered, entry.sameKey)
+	})
+	return st.writeBinary(name, latest)
+}
+
+func (entry BinaryPendingRecord) sameKey(other BinaryPendingRecord) bool {
+	return entry.OpID == other.OpID && entry.Step == other.Step && entry.SHA256 == other.SHA256
+}
+
+func (st Store) writeBinary(name string, s *BinaryState) error {
 	s.Kind = "binary"
 	if s.Kept == nil {
 		s.Kept = []BinaryRelease{}

@@ -284,13 +284,13 @@ func (r *binaryRun) rollbackUnitAfter(ctx context.Context, p *state.BinaryIntent
 }
 
 func (r *binaryRun) resumeUnitRollback(ctx context.Context, p *state.BinaryIntent) error {
-	if err := r.journalUnitRollbackRecords(p); err != nil {
-		return err
-	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.bin.Timeout.D())
 	defer cancel()
 
 	if p.Previous == nil {
+		if err := r.journalUnitRollbackRecords(p); err != nil {
+			return err
+		}
 		return r.failUnitRollback(p, "rollback_restore", unitRestore, errors.New("missing previous build"))
 	}
 	for replay := true; ; replay = false {
@@ -303,11 +303,18 @@ func (r *binaryRun) resumeUnitRollback(ctx context.Context, p *state.BinaryInten
 				return r.recoveryError("saved rollback step health requires hooks.health")
 			}
 		}
-		if replay && step != unitRestore {
-			if _, err := r.rewindUnitRollback(ctx, p); err != nil {
+		if replay {
+			if step != unitRestore {
+				if _, err := r.rewindUnitRollback(ctx, p); err != nil {
+					return err
+				}
+				step = p.RollbackStep
+			}
+			// Preserve even a legacy intent verbatim when rechecking
+			// fails. Migrate its payloads only after the check succeeds.
+			if err := r.journalUnitRollbackRecords(p); err != nil {
 				return err
 			}
-			step = p.RollbackStep
 		}
 		r.checkpoint(binaryCheckpoint("rollback_" + step))
 		var next string
@@ -448,13 +455,26 @@ func (r *binaryRun) failUnitRollback(p *state.BinaryIntent, failed, step string,
 // rewindUnitRollback checks both bytes and context before using a saved
 // cursor or committing the restored build.
 func (r *binaryRun) rewindUnitRollback(ctx context.Context, p *state.BinaryIntent) (bool, error) {
-	files, err := openBinaryFiles(ctx, p.InstallPath, r.root)
-	if err == nil {
-		var matches bool
-		matches, err = files.matches(ctx, files.path, p.Previous.SHA256)
-		if matches && err == nil {
-			return false, nil
-		}
+	if err := ctx.Err(); err != nil {
+		return false, r.recoveryError("check restored binary: %v", err)
+	}
+	open := r.binaryRecheckOpen
+	if open == nil {
+		open = openBinaryFiles
+	}
+	files, err := open(ctx, p.InstallPath, r.root)
+	if err != nil {
+		return false, r.recoveryError("check restored binary: %v", err)
+	}
+	matches, err := files.matches(ctx, files.path, p.Previous.SHA256)
+	if err != nil {
+		return false, r.recoveryError("check restored binary: %v", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return false, r.recoveryError("check restored binary: %v", err)
+	}
+	if matches {
+		return false, nil
 	}
 	p.RollbackStep, p.RestartDone, p.RollbackPID = unitRestore, false, 0
 	if err := r.saveIntent(p); err != nil {

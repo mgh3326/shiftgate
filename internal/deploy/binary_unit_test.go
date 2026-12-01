@@ -2,11 +2,13 @@ package deploy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -419,9 +421,9 @@ func TestBinaryUnitRollbackRetriesOtherQueuedPayload(t *testing.T) {
 	// was removed. The other file remains independently eligible.
 	path := filepath.Join(f.gate.recordDir("tool"), entries[0].Name())
 	payload := []byte(f.read(path))
-	r := binaryRun{Gate: f.gate, cur: st}
+	r := binaryRun{Gate: f.gate, bin: f.gate.Cfg.Binary("tool"), cur: st}
 	r.addPendingBinaryRecord(st.Pending.OpID, "replay", payload)
-	if err := f.gate.Store.SaveBinary("tool", st); err != nil {
+	if err := r.save(); err != nil {
 		t.Fatal(err)
 	}
 	f.write(f.ready, "", 0o600)
@@ -534,7 +536,6 @@ func TestBinaryUnitRollbackRestartsWhileRecordsPathBlocked(t *testing.T) {
 	}
 	early := f.ready + "-early"
 	f.write(f.run, fmt.Sprintf(`#!/bin/sh
-: <&4 && : <&5 || exit 78
 grep -q 'health rollback ' %q || { touch %q; exit 17; }
 cat >> "$2"
 printf '\n' >> "$2"
@@ -775,6 +776,151 @@ func TestBinaryUnitRollbackRechecksInstalledBuildBeforeCommit(t *testing.T) {
 	f.assertStoppedUnitRollback(unitRestore, "rollback_restore")
 	if !strings.Contains(f.read(trace), "health rollback ") || f.read(f.path) != binaryScript("v9.9.9") {
 		t.Fatal("the window did not run on the replacement or recovery overwrote a foreign binary")
+	}
+}
+
+func TestBinaryUnitRollbackRecheckTimeoutKeepsJournal(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		resume, legacy bool
+	}{
+		{"final", false, false},
+		{"resume_ready", true, false},
+		{"legacy_ready", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newReleaseFixture(t)
+			f.old()
+			b, trace := f.tracedUnit("ready:forward) exit 6;;")
+			timeout := config.Duration(6 * time.Second)
+			b.Timeout = &timeout
+			f.write(filepath.Join(filepath.Dir(f.path), "matchpathcon"), "#!/bin/sh\nexec sleep 30\n", 0o700)
+			if tc.resume {
+				f.interruptUnitAt("rollback_ready")
+			}
+			if tc.legacy {
+				st := f.state()
+				st.Pending.RollbackRecordsJournaled = false
+				st.Pending.ForwardRecord = &state.BinarySavedRecord{Payload: st.PendingRecords[0].Payload}
+				st.PendingRecords = nil
+				if err := f.gate.Store.SaveBinary("tool", st); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var saved *state.BinaryIntent
+			if tc.resume {
+				saved = f.state().Pending
+			}
+			f.gate.binaryRecheckOpen = func(ctx context.Context, path string, dir installDirectory) (binaryFiles, error) {
+				if saved == nil {
+					saved = f.state().Pending
+				}
+				label, err := binarySELinuxLabel(ctx, path)
+				return binaryFiles{path: path, dir: dir, label: label}, err
+			}
+			var err error
+			if tc.resume {
+				_, err = f.gate.RecoverBinary(t.Context(), "tool")
+			} else {
+				_, err = f.gate.FollowBinary(t.Context(), "tool")
+			}
+			if ExitCode(err) != 3 || !strings.Contains(err.Error(), "matchpathcon") {
+				t.Fatalf("recheck = %v, want matchpathcon recovery error", err)
+			}
+			if current := f.state().Pending; saved == nil || !saved.RestartDone || saved.RollbackPID != 42 ||
+				!reflect.DeepEqual(current, saved) {
+				t.Fatalf("check error changed the intent: before=%+v after=%+v", saved, current)
+			}
+			f.gate.binaryRecheckOpen = nil
+			f.recoverUnit(1)
+			f.assertInstalled("v1.0.0")
+			if calls := strings.Count(f.read(trace), "restart rollback "); calls != 1 {
+				t.Fatalf("journaled restart ran %d times", calls)
+			}
+		})
+	}
+}
+
+func TestBinaryUnitRecordDrainReleasesLifecycleLocks(t *testing.T) {
+	for _, idle := range []bool{true, false} {
+		t.Run(fmt.Sprintf("idle_recover=%t", idle), func(t *testing.T) {
+			f := newReleaseFixture(t)
+			f.old()
+			b, _ := f.tracedUnit("")
+			if idle {
+				f.blockUnitRecords()
+				f.follow(0, FollowDeployed, "")
+				if len(f.state().Kept) == 0 {
+					t.Fatal("idle recovery must have a kept build to check")
+				}
+				f.unblockUnitRecords()
+			}
+			f.release("v1.2.0", binaryScript("v1.2.0"))
+			dir := filepath.Dir(f.path)
+			other := *b
+			other.Name, other.Layout.File, other.Unit, other.Restart, other.Hooks, other.Record =
+				"other", filepath.Join(dir, "other"), nil, nil, config.BinaryHooks{}, true
+			f.gate.Cfg.Binaries = append(f.gate.Cfg.Binaries, &other)
+			f.gate.HostLockWait = time.Millisecond
+			entered, release := filepath.Join(dir, "recorder-entered"), filepath.Join(dir, "recorder-release")
+			f.write(f.run, fmt.Sprintf(`#!/bin/sh
+touch %q
+while [ ! -e %q ]; do sleep 0.02; done
+cat >> "$2"
+printf '\n' >> "$2"
+`, entered, release), 0o700)
+			done := make(chan error, 1)
+			go func() {
+				var err error
+				if idle {
+					_, err = f.gate.RecoverBinary(t.Context(), "tool")
+				} else {
+					_, err = f.gate.FollowBinary(t.Context(), "tool")
+				}
+				done <- err
+			}()
+			finished := false
+			defer func() {
+				f.write(release, "", 0o600)
+				if !finished {
+					<-done
+				}
+			}()
+			for deadline := time.Now().Add(10 * time.Second); ; {
+				if _, err := os.Stat(entered); err == nil {
+					break
+				}
+				select {
+				case err := <-done:
+					finished = true
+					t.Fatalf("operation returned before recorder entered: %v", err)
+				default:
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("recorder never entered")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if _, err := f.gate.DeployBinary(t.Context(), "other", "v1.2.0"); err != nil {
+				t.Fatalf("another binary could not deploy while recorder was blocked: %v", err)
+			}
+			if _, err := f.gate.DeployBinary(t.Context(), "tool", "v1.2.0"); err != nil {
+				t.Fatalf("same binary could not deploy while recorder was blocked: %v", err)
+			}
+			f.write(release, "", 0o600)
+			err := <-done
+			finished = true
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.assertInstalled("v1.2.0")
+			f.pendingUnitRecords("success/")
+			f.recoverUnit(0)
+			f.pendingUnitRecords()
+			if lines := f.recordLines(); len(lines) != 2 {
+				t.Fatalf("expected two deliveries across both drains: %q", lines)
+			}
+		})
 	}
 }
 

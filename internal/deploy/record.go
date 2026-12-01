@@ -99,7 +99,7 @@ func runRecordCommand(ctx context.Context, hook *config.Record, payload []byte, 
 }
 
 func runRecordHook(ctx context.Context, hook *config.Record, payload []byte, run *binaryRun) error {
-	if run == nil {
+	if run == nil || run.lock == nil {
 		return runRecordCommand(ctx, hook, payload)
 	}
 	host := run.host

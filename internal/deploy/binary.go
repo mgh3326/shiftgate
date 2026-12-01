@@ -39,11 +39,12 @@ const (
 
 type binaryRun struct {
 	*Gate
-	bin        *config.Binary
-	cur        *state.BinaryState
-	path       string
-	root       installDirectory
-	lock, host *state.Lock
+	bin          *config.Binary
+	cur          *state.BinaryState
+	path         string
+	root         installDirectory
+	lock, host   *state.Lock
+	addedRecords []state.BinaryPendingRecord
 }
 
 func (g *Gate) beginBinary(name string) (*binaryRun, *state.Lock, error) {
@@ -65,7 +66,13 @@ func (g *Gate) beginBinary(name string) (*binaryRun, *state.Lock, error) {
 	return &binaryRun{Gate: g, bin: bin, cur: cur, path: bin.Layout.File, lock: lock}, lock, nil
 }
 
-func (r *binaryRun) save() error { return r.Store.SaveBinary(r.bin.Name, r.cur) }
+func (r *binaryRun) save() error {
+	if err := r.Store.SaveBinaryTransition(r.bin.Name, r.cur, r.addedRecords); err != nil {
+		return err
+	}
+	r.addedRecords = nil
+	return nil
+}
 
 func (r *binaryRun) result(action, tag, reason string) *BinaryResult {
 	return &BinaryResult{Name: r.bin.Name, Action: action, Tag: tag, Reason: reason}
@@ -167,23 +174,27 @@ func (g *Gate) RollbackBinary(ctx context.Context, name string) (*BinaryResult, 
 }
 
 func (g *Gate) runBinary(ctx context.Context, name, op, tag string) (*BinaryResult, error) {
-	r, lock, err := g.beginBinary(name)
-	if err != nil {
-		return nil, err
-	}
-	defer lock.Unlock()
-	defer r.unlockHost()
-	result, err := r.runBinary(ctx, op, tag)
-	if r.bin.Unit != nil {
-		r.deliverPendingBinaryRecords(ctx)
-	}
-	return result, err
+	return g.runLockedBinary(ctx, name, func(r *binaryRun) (*BinaryResult, error) {
+		return r.runBinary(ctx, op, tag)
+	})
 }
 
-func (r *binaryRun) unlockHost() {
-	if r.host != nil {
-		r.host.Unlock()
+func (g *Gate) runLockedBinary(ctx context.Context, name string, run func(*binaryRun) (*BinaryResult, error)) (*BinaryResult, error) {
+	unit := false
+	result, err := func() (*BinaryResult, error) {
+		r, lock, err := g.beginBinary(name)
+		if err != nil {
+			return nil, err
+		}
+		defer lock.Unlock()
+		defer func() { r.host.Unlock() }()
+		unit = r.bin.Unit != nil
+		return run(r)
+	}()
+	if unit {
+		g.deliverPendingBinaryRecords(ctx, name)
 	}
+	return result, err
 }
 
 func (r *binaryRun) runBinary(ctx context.Context, op, tag string) (*BinaryResult, error) {
