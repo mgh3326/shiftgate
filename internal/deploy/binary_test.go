@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -36,6 +37,18 @@ type releaseFixture struct {
 	headGate       func()
 	requests       atomic.Int32
 	api, sum, dl   atomic.Int32
+}
+
+// The library tests re-execute the test binary with the real supervisor.
+func TestBinaryCommandSupervisorProcess(t *testing.T) {
+	for i, arg := range os.Args {
+		if arg == "--" && i+1 < len(os.Args) {
+			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+			code := RunBinaryCommandSupervisor(ctx, os.Args[i+1:])
+			stop()
+			os.Exit(code)
+		}
+	}
 }
 
 func newReleaseFixture(t *testing.T) *releaseFixture {
@@ -86,7 +99,10 @@ binaries:
 		fmt.Fprintf(w, `{"sha":%q,"statuses":[{"context":"deploy-ok","state":%q}]}`, testCommit, f.status)
 	}))
 	t.Cleanup(api.Close)
-	f.gate = &Gate{Cfg: cfg, Store: state.Store{Dir: cfg.StateDir}, GitHubWebBaseURL: web.URL, GitHubBaseURL: api.URL}
+	f.gate = &Gate{
+		Cfg: cfg, Store: state.Store{Dir: cfg.StateDir}, GitHubWebBaseURL: web.URL, GitHubBaseURL: api.URL,
+		binarySupervisorArgv: []string{os.Args[0], "-test.run=^TestBinaryCommandSupervisorProcess$", "--"},
+	}
 	return f
 }
 
@@ -456,6 +472,31 @@ func TestBinaryRecordRetry(t *testing.T) {
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("accepted record was not deleted: %v", err)
 	}
+}
+
+func TestBinaryRecordReleasesLockWithBackgroundChild(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.write(f.run, `#!/bin/sh
+set -eu
+/bin/sleep 30 </dev/null >/dev/null 2>&1 &
+printf '%s\n' "$!" > "$1"
+cat > "$2"
+`, 0o700)
+	f.follow(0, FollowDeployed, "")
+	var pid int
+	if _, err := fmt.Sscanf(f.read(f.ready), "%d", &pid); err != nil || pid <= 0 {
+		t.Fatalf("invalid record child PID: %q (%v)", f.read(f.ready), err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	if err := syscall.Kill(pid, 0); err != nil {
+		t.Fatalf("record background child is not alive: %v", err)
+	}
+	f.assertRecord(f.read(f.records), "success", f.latest, nil)
+	lock, err := f.gate.Store.LockService("tool")
+	if err != nil {
+		t.Fatalf("lock after record hook exits: %v", err)
+	}
+	defer lock.Unlock()
 }
 
 func TestBinaryManualHold(t *testing.T) {

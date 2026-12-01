@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -98,21 +97,16 @@ func (r *binaryRun) adopt(ctx context.Context) error {
 	return r.save()
 }
 
-func (r *binaryRun) binaryCommand(ctx context.Context, argv []string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	// If Shiftgate is killed, the child keeps other operations out until
-	// it exits. ExtraFiles leaves close-on-exec set in the parent.
-	cmd.ExtraFiles = []*os.File{r.lock.File()}
-	return cmd
-}
-
 func (r *binaryRun) version(ctx context.Context, candidate state.BinaryRelease, opID, phase, previousTag string) (string, error) {
 	argv := r.binaryArgv(r.bin.Version, candidate, opID, phase, previousTag)
-	cmd := r.binaryCommand(ctx, argv)
+	cmd, err := r.supervisedBinaryCommand(argv, r.lock.File(), binaryCommandNormal)
+	if err != nil {
+		return "", fmt.Errorf("version command: %w", err)
+	}
 	cmd.WaitDelay = time.Second
 	var out versionOutput
 	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil {
+	if err := runSupervisedBinaryCommand(ctx, cmd); err != nil {
 		return "", fmt.Errorf("version command: %w", err)
 	}
 	if out.truncated {

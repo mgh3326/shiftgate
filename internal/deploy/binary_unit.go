@@ -7,7 +7,6 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/mgh3326/shiftgate/internal/state"
@@ -25,13 +24,12 @@ func (r *binaryRun) hook(ctx context.Context, p *state.BinaryIntent, phase, name
 		unit = r.bin.Unit.Name
 	}
 	argv := r.binaryArgv(template, p.Candidate, p.OpID, phase, previousTag, "{unit}", unit, "{pid}", strconv.Itoa(pid))
-	cmd := r.binaryCommand(ctx, argv)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	cmd, err := r.supervisedBinaryCommand(argv, r.lock.File(), binaryCommandNormal)
+	if err == nil {
+		err = runSupervisedBinaryCommand(ctx, cmd)
 	}
 	rc := 0
-	if err := cmd.Run(); err != nil {
+	if err != nil {
 		rc = -1
 		var exit *exec.ExitError
 		if ctx.Err() == nil && errors.As(err, &exit) {

@@ -61,6 +61,9 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == deploy.BinaryCommandSupervisor {
+		return deploy.RunBinaryCommandSupervisor(ctx, args[1:])
+	}
 	global := flag.NewFlagSet("shiftgate", flag.ContinueOnError)
 	global.SetOutput(stderr)
 	global.Usage = func() { fmt.Fprint(stderr, usage) }

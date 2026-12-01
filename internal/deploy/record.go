@@ -84,7 +84,7 @@ func (g *Gate) sendRecord(ctx context.Context, svc *config.Service, swap state.S
 	if err != nil {
 		return err
 	}
-	if err := g.deliverOrKeepRecordAfterError(ctx, svc.Name, swap.OpID, payload, commandErr); err != nil {
+	if err := g.deliverOrKeepRecordAfterError(ctx, svc.Name, swap.OpID, payload, commandErr, nil); err != nil {
 		return err
 	}
 	if headErr != nil || previousErr != nil {
@@ -93,7 +93,7 @@ func (g *Gate) sendRecord(ctx context.Context, svc *config.Service, swap state.S
 	return nil
 }
 
-func runRecordCommand(ctx context.Context, hook *config.Record, payload []byte, inherited ...*os.File) error {
+func runRecordCommand(ctx context.Context, hook *config.Record, payload []byte) error {
 	commandCtx, cancelCommand := context.WithTimeout(ctx, hook.Timeout.D())
 	defer cancelCommand()
 	readyRead, readyWrite, err := os.Pipe()
@@ -104,7 +104,7 @@ func runRecordCommand(ctx context.Context, hook *config.Record, payload []byte, 
 	commandArgs := append([]string{"-c", recordCommandWrapper, "shiftgate-record", hook.Command[0]}, hook.Command[1:]...)
 	cmd := exec.CommandContext(commandCtx, "/bin/sh", commandArgs...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.ExtraFiles = append([]*os.File{readyWrite}, inherited...)
+	cmd.ExtraFiles = []*os.File{readyWrite}
 	ready := make(chan struct{})
 	var readyErr error
 	cmd.Cancel = func() error {
@@ -141,6 +141,26 @@ func runRecordCommand(ctx context.Context, hook *config.Record, payload []byte, 
 		return err
 	}
 	return nil
+}
+
+func (g *Gate) runRecordHook(ctx context.Context, hook *config.Record, payload []byte, lock *os.File) error {
+	if lock == nil {
+		return runRecordCommand(ctx, hook, payload)
+	}
+	commandCtx, cancel := context.WithTimeout(ctx, hook.Timeout.D())
+	defer cancel()
+
+	cmd, err := g.supervisedBinaryCommand(hook.Command, lock, binaryCommandRecord)
+	if err != nil {
+		return err
+	}
+	cmd.Stdin = bytes.NewReader(payload)
+	cmd.WaitDelay = 3 * time.Second
+	err = runSupervisedBinaryCommand(commandCtx, cmd)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("timed out after %s", hook.Timeout.D())
+	}
+	return err
 }
 
 const recordCommandWrapper = `
