@@ -73,6 +73,19 @@ type Record struct {
 	Timeout *Duration `yaml:"timeout"`
 }
 
+// RecordSetting is the per-service or per-binary record override. The only
+// supported value is the literal string "off"; absence inherits the global
+// record hook.
+type RecordSetting bool
+
+func (s *RecordSetting) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind != yaml.ScalarNode || n.Tag != "!!str" || n.Value != "off" {
+		return fmt.Errorf("line %d: record must be the literal value off", n.Line)
+	}
+	*s = true
+	return nil
+}
+
 // LogOptions bounds the json-file logs of every container shiftgate runs.
 // A service's own log block overrides the top-level one field by field.
 type LogOptions struct {
@@ -141,13 +154,14 @@ type Timeouts struct {
 // Service is one routed service. A service with Upstream set is a static
 // route (render only); every other service is blue-green.
 type Service struct {
-	Name     string   `yaml:"name"`
-	Mode     string   `yaml:"mode"` // http (default) or tcp
-	Binds    []string `yaml:"binds"`
-	Frontend string   `yaml:"frontend"`
-	Backend  string   `yaml:"backend"`
-	Health   Health   `yaml:"health"`
-	Check    Check    `yaml:"check"`
+	Name     string        `yaml:"name"`
+	Record   RecordSetting `yaml:"record"`
+	Mode     string        `yaml:"mode"` // http (default) or tcp
+	Binds    []string      `yaml:"binds"`
+	Frontend string        `yaml:"frontend"`
+	Backend  string        `yaml:"backend"`
+	Health   Health        `yaml:"health"`
+	Check    Check         `yaml:"check"`
 
 	// Static route.
 	Upstream string `yaml:"upstream"`

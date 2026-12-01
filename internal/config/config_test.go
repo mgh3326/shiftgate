@@ -1,6 +1,9 @@
 package config_test
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -198,6 +201,43 @@ func TestRecordConfig(t *testing.T) {
 				t.Fatalf("record = %+v, want command /bin/true and timeout %s", r, tc.timeout)
 			}
 		})
+	}
+}
+
+func TestRecordOptOutConfig(t *testing.T) {
+	off, err := config.Parse([]byte(strings.Replace(base, "    image:", "    record: off\n    image:", 1)))
+	if err != nil || !bool(off.Services[0].Record) {
+		t.Fatalf("service record: off = %+v, %v", off, err)
+	}
+
+	for _, value := range []string{"on", "false", "yes", "true", "trueish"} {
+		t.Run("service/"+value, func(t *testing.T) {
+			_, err := config.Parse([]byte(strings.Replace(base, "    image:", "    record: "+value+"\n    image:", 1)))
+			if err == nil || !strings.Contains(err.Error(), "record must be the literal value off") {
+				t.Fatalf("record: %s error = %v", value, err)
+			}
+		})
+		t.Run("binary/"+value, func(t *testing.T) {
+			data := base + "binaries:\n  - name: tool\n    record: " + value + "\n    github: owner/repo\n    asset: tool\n    require_status: [deploy-ok]\n    version: ['{candidate}']\n    layout: {file: /tmp/tool}\n"
+			_, err := config.Parse([]byte(data))
+			if err == nil || !strings.Contains(err.Error(), "record must be the literal value off") {
+				t.Fatalf("record: %s error = %v", value, err)
+			}
+		})
+	}
+
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(dir, "state")
+	if err := os.Mkdir(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	data := fmt.Sprintf("state_dir: %q\n", stateDir) + base + fmt.Sprintf("binaries:\n  - name: tool\n    record: off\n    github: owner/repo\n    asset: tool\n    require_status: [deploy-ok]\n    version: ['{candidate}']\n    layout: {file: %q}\n", filepath.Join(dir, "tool"))
+	f, err := config.Parse([]byte(data))
+	if err != nil || len(f.Binaries) != 1 || !bool(f.Binaries[0].Record) {
+		t.Fatalf("binary record: off = %+v, %v", f, err)
 	}
 }
 
