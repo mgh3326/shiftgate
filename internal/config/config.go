@@ -395,7 +395,7 @@ func (f *File) validate() error {
 	}
 	h := f.HAProxy
 	if h.ReloadWait == nil || h.ReloadWait.D() < time.Second || h.ReloadWait.D() > 2*time.Minute {
-		bad("haproxy.reload_wait must be 1s-2m")
+		bad("haproxy.reload_wait는 1s~2m이어야 합니다")
 	}
 	for _, p := range []string{h.Config, h.Socket} {
 		if !strings.HasPrefix(p, "/") {
