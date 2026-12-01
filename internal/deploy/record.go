@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -37,8 +39,12 @@ type deployRecord struct {
 // finishRecorded runs after the last state write, including any follow hold.
 func (g *Gate) finishRecorded(ctx context.Context, ss *session, operation string) {
 	ss.release()
+	recordCtx := ctx
+	if ctx.Err() != nil {
+		recordCtx = context.WithoutCancel(ctx)
+	}
 	for _, swap := range ss.records {
-		if err := g.sendRecord(context.WithoutCancel(ctx), ss.svc, swap, operation); err != nil {
+		if err := g.sendRecord(recordCtx, ss.svc, swap, operation); err != nil {
 			reason := strings.NewReplacer("\n", " ", "\r", " ").Replace(err.Error())
 			g.logf("%s: record command failed (the operation result stands): %s", ss.svc.Name, reason)
 		}
@@ -76,16 +82,47 @@ func (g *Gate) sendRecord(ctx context.Context, svc *config.Service, swap state.S
 	}
 	commandCtx, cancelCommand := context.WithTimeout(ctx, hook.Timeout.D())
 	defer cancelCommand()
-	cmd := exec.CommandContext(commandCtx, hook.Command[0], hook.Command[1:]...)
+	readyRead, readyWrite, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer readyRead.Close()
+	commandArgs := append([]string{"-c", recordCommandWrapper, "shiftgate-record", hook.Command[0]}, hook.Command[1:]...)
+	cmd := exec.CommandContext(commandCtx, "/bin/sh", commandArgs...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.ExtraFiles = []*os.File{readyWrite}
+	ready := make(chan struct{})
+	var readyErr error
 	cmd.Cancel = func() error {
+		<-ready
+		if readyErr != nil {
+			return readyErr
+		}
 		return terminateRecordProcessGroup(cmd.Process.Pid)
 	}
 	cmd.Stdin = bytes.NewReader(payload)
 	cmd.WaitDelay = 3 * time.Second
-	if err := cmd.Run(); err != nil {
+	go func() {
+		var signal [1]byte
+		_, readyErr = io.ReadFull(readyRead, signal[:])
+		close(ready)
+	}()
+	if err := cmd.Start(); err != nil {
+		readyWrite.Close()
+		return err
+	}
+	readyWrite.Close()
+	if err := cmd.Wait(); err != nil {
+		if errors.Is(err, exec.ErrWaitDelay) {
+			if cleanupErr := terminateRecordProcessGroup(cmd.Process.Pid); cleanupErr != nil {
+				return fmt.Errorf("terminate record process group after stdin wait: %w", cleanupErr)
+			}
+		}
 		if commandCtx.Err() != nil {
-			return fmt.Errorf("timed out after %s", hook.Timeout.D())
+			if errors.Is(commandCtx.Err(), context.DeadlineExceeded) {
+				return fmt.Errorf("timed out after %s", hook.Timeout.D())
+			}
+			return commandCtx.Err()
 		}
 		return err
 	}
@@ -95,11 +132,36 @@ func (g *Gate) sendRecord(ctx context.Context, svc *config.Service, swap state.S
 	return nil
 }
 
+const recordCommandWrapper = `
+trap 'while :; do sleep 1; done' TERM
+printf x >&3
+exec 3>&-
+"$@"
+exit $?
+`
+
 func terminateRecordProcessGroup(pid int) error {
 	if err := syscall.Kill(-pid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
 		return err
+	} else if errors.Is(err, syscall.ESRCH) {
+		return nil
 	}
-	time.Sleep(2 * time.Second)
+	deadline := time.Now().Add(2 * time.Second)
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(-pid, 0); errors.Is(err, syscall.ESRCH) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		<-ticker.C
+	}
+	if err := syscall.Kill(-pid, 0); errors.Is(err, syscall.ESRCH) {
+		return nil
+	} else if err != nil {
+		return err
+	}
 	if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
 		return err
 	}
