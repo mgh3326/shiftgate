@@ -16,6 +16,11 @@ on:
   workflow_dispatch:
   # The manual ref path calls this stage (ci.yml workflow_dispatch suite=main).
   workflow_call:
+    inputs:
+      ref:
+        description: Exact commit SHA to test
+        required: false
+        type: string
 
 # Only the verdict job writes commit statuses; candidate code never sees that
 # token (checkouts also keep no credentials).
@@ -34,6 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
@@ -52,6 +58,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
@@ -78,6 +85,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
@@ -104,7 +112,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          TARGET_SHA: ${{ github.sha }}
+          TARGET_SHA: ${{ inputs.ref || github.sha }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           VET_RESULT: ${{ needs.vet.result }}
