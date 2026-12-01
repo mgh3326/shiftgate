@@ -28,8 +28,9 @@ permissions:
   contents: read
 
 concurrency:
-  # A newer main head cancels an older run: only the newest head matters.
-  group: main-${{ github.repository }}
+  # A newer run for the same target cancels its predecessor. Default runs share
+  # a group; exact-ref calls stay isolated from one another and from main.
+  group: main-${{ github.repository }}-${{ inputs.ref || 'default' }}
   cancel-in-progress: true
 
 jobs:
@@ -44,7 +45,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.x'
-          cache: true
+          cache: ${{ inputs.ref == '' }}
       - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./...
 
@@ -63,7 +64,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.x'
-          cache: true
+          cache: ${{ inputs.ref == '' }}
       - name: Install HAProxy
         run: |
           sudo apt-get update -qq
@@ -90,7 +91,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.x'
-          cache: true
+          cache: ${{ inputs.ref == '' }}
       - run: go build -trimpath -ldflags='-s -w' -o dist/shiftgate-${{ matrix.goos }}-${{ matrix.goarch }} ./cmd/shiftgate
         env:
           CGO_ENABLED: '0'
@@ -98,7 +99,7 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
 
   ci-ok:
-    name: ci-ok
+    name: post-ci-ok
     permissions:
       contents: read
       statuses: write
