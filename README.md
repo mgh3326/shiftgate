@@ -192,7 +192,8 @@ The command receives one JSON object on stdin followed by EOF, after state
 is saved, the swap log is appended and the service lock is released.
 The command's stdout and stderr are discarded. Hook failures produce a
 warning on shiftgate's stderr and preserve the operation result.
-컨테이너 레코드 전달에 실패하면 페이로드를 `<state_dir>/<svc>/records/`에 보관하고, 해당 서비스의 다음 작업에서 다시 전달합니다.
+컨테이너 레코드 전달에 실패하면 페이로드를
+`<state_dir>/<svc>/records/`에 보관하고, 해당 서비스의 다음 작업에서 다시 전달합니다.
 
 | Field | Value |
 | --- | --- |
