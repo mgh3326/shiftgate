@@ -138,9 +138,13 @@ func (g *Gate) Follow(ctx context.Context, name, tag string) (*FollowResult, err
 		logHoldRelease()
 	}
 	if checksStatus {
-		reason, err := g.followStatus(ctx, ss, digest, releasedHold != nil)
+		reason, saving, err := g.followStatus(ctx, ss, digest, releasedHold != nil)
 		if err != nil {
-			if hook != nil && clearGate {
+			// Restore the committed hold only when the status check failed
+			// before it wrote anything. A save that failed at its directory
+			// sync has already installed the new verdict, and writing the
+			// older state again would revive the hold it released.
+			if hook != nil && clearGate && !saving {
 				if saveErr := saveClearedGate(); saveErr != nil {
 					return nil, saveErr
 				}

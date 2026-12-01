@@ -13,27 +13,30 @@ import (
 )
 
 // followStatus returns an empty reason only after every required status passed.
-func (g *Gate) followStatus(ctx context.Context, ss *session, digest string, releaseHold bool) (string, error) {
+// saving reports that a state save was attempted: a save that fails at its
+// directory sync has already renamed the new file into place, so the caller
+// must not write older state over it.
+func (g *Gate) followStatus(ctx context.Context, ss *session, digest string, releaseHold bool) (reason string, saving bool, err error) {
 	cur, svc := ss.cur, ss.svc
 	if cached := cur.Gate; cached != nil && g.freshWaiting(cached.Verdict, cached.Reason, cached.CheckedAt, svc.Follow.Recheck.D()) {
 		if releaseHold {
 			if err := g.Store.Save(cur); err != nil {
-				return "", fail(CodeFailed, "release follow hold: %v", err)
+				return "", true, fail(CodeFailed, "release follow hold: %v", err)
 			}
 		}
-		return cached.Reason, nil
+		return cached.Reason, false, nil
 	}
 
 	ref := svc.Image + "@" + digest
 	if err := g.Docker.Pull(ctx, ref); err != nil {
-		return "", fail(CodeFailed, "follow %s: pull %s: %v", svc.Name, ref, err)
+		return "", false, fail(CodeFailed, "follow %s: pull %s: %v", svc.Name, ref, err)
 	}
 	info, err := g.Docker.ImageInfo(ctx, ref)
 	if err != nil {
-		return "", fail(CodeFailed, "follow %s: inspect %s: %v", svc.Name, ref, err)
+		return "", false, fail(CodeFailed, "follow %s: inspect %s: %v", svc.Name, ref, err)
 	}
 
-	reason := "no_revision"
+	reason = "no_revision"
 	if revisionRE.MatchString(info.Revision) {
 		reason = "no_source"
 		source, github := strings.CutPrefix(info.Source, "https://github.com/")
@@ -46,13 +49,13 @@ func (g *Gate) followStatus(ctx context.Context, ss *session, digest string, rel
 		}
 	}
 	if reason == "" {
-		return "", nil
+		return "", false, nil
 	}
 	cur.Gate = &state.FollowGate{Digest: digest, Verdict: FollowWaiting, Reason: reason, CheckedAt: g.now()}
 	if err := g.Store.Save(cur); err != nil {
-		return "", fail(CodeFailed, "write follow gate: %v", err)
+		return "", true, fail(CodeFailed, "write follow gate: %v", err)
 	}
-	return reason, nil
+	return reason, true, nil
 }
 
 type commitStatus struct {
