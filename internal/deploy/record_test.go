@@ -4,12 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/cryptotest"
 	"time"
@@ -25,11 +30,78 @@ const revision1 = "1111111111111111111111111111111111111111"
 const revision2 = "2222222222222222222222222222222222222222"
 
 func TestRecordHelper(t *testing.T) {
-	args := os.Args
-	if len(args) < 5 || args[len(args)-4] != "--" {
+	separator := -1
+	for i, arg := range os.Args {
+		if arg == "--" {
+			separator = i
+			break
+		}
+	}
+	if separator < 0 || len(os.Args)-separator < 4 {
 		return
 	}
-	mode, dir, output := args[len(args)-3], args[len(args)-2], args[len(args)-1]
+	args := os.Args[separator+1:]
+	mode, dir, output := args[0], args[1], args[2]
+	if mode == "grandchild" {
+		time.Sleep(3 * time.Second)
+		if err := os.WriteFile(output, []byte("late write"), 0600); err != nil {
+			os.Exit(2)
+		}
+		os.Exit(0)
+	}
+	if mode == "slow-marker" {
+		time.Sleep(6 * time.Second)
+		if err := os.WriteFile(output, []byte("late write"), 0600); err != nil {
+			os.Exit(2)
+		}
+		os.Exit(0)
+	}
+	if mode == "spawn-grandchild" {
+		pidFile := args[3]
+		child := exec.Command(os.Args[0], "-test.run=^TestRecordHelper$", "--", "grandchild", dir, output)
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(pidFile, []byte(strconv.Itoa(child.Process.Pid)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		finished := make(chan error, 1)
+		go func() { finished <- child.Wait() }()
+		terminated := make(chan os.Signal, 1)
+		signal.Notify(terminated, syscall.SIGTERM)
+		defer signal.Stop(terminated)
+		select {
+		case <-terminated:
+			<-finished
+			os.Exit(0)
+		case <-finished:
+			os.Exit(0)
+		}
+	}
+	if mode == "spawn-orphan" {
+		pidFile := args[3]
+		child := exec.Command(os.Args[0], "-test.run=^TestRecordHelper$", "--", "slow-marker", dir, output)
+		child.Stdin = os.Stdin
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(pidFile, []byte(strconv.Itoa(child.Process.Pid)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		os.Exit(0)
+	}
+	if mode == "wait" {
+		if len(args) > 3 {
+			if err := os.WriteFile(args[3], []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(output, []byte("started"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Hour)
+		os.Exit(0)
+	}
 	if mode == "timeout" {
 		time.Sleep(time.Hour)
 		os.Exit(2)
@@ -74,7 +146,7 @@ func (h *harness) configureRecord(mode string) string {
 	}
 	output := filepath.Join(h.t.TempDir(), "records")
 	timeout := config.Duration(time.Second)
-	if mode == "capture" {
+	if mode == "capture" || mode == "exit" {
 		// The re-exec test binary has a one-second exit delay under -race.
 		timeout = config.Duration(5 * time.Second)
 	}
@@ -83,6 +155,142 @@ func (h *harness) configureRecord(mode string) string {
 		Target:  "oci", Timeout: &timeout,
 	}
 	return output
+}
+
+func TestRecordTimeoutKillsGrandchild(t *testing.T) {
+	h := newHarness(t)
+	h.docker.imageInfo[digest(1)] = docker.ImageInfo{Revision: revision1}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "marker")
+	pidFile := filepath.Join(dir, "grandchild.pid")
+	timeout := config.Duration(2 * time.Second)
+	h.cfg.Record = &config.Record{
+		Command: []string{exe, "-test.run=^TestRecordHelper$", "--", "spawn-grandchild", h.store.Dir, marker, pidFile},
+		Target:  "oci", Timeout: &timeout,
+	}
+	if _, err := h.gate.Deploy(context.Background(), "web", digest(1)); err != nil {
+		t.Fatal(err)
+	}
+	pidBytes, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("grandchild pid file: %v", err)
+	}
+	pid, err := strconv.Atoi(string(pidBytes))
+	if err != nil {
+		t.Fatalf("grandchild pid %q: %v", pidBytes, err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("grandchild wrote marker after timeout: %v", err)
+	}
+	assertProcessGone(t, pid)
+}
+
+func TestRecordCancellationStopsHook(t *testing.T) {
+	h := newHarness(t)
+	h.docker.imageInfo[digest(1)] = docker.ImageInfo{Revision: revision1}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(t.TempDir(), "started")
+	pidFile := filepath.Join(t.TempDir(), "hook.pid")
+	timeout := config.Duration(5 * time.Second)
+	h.cfg.Record = &config.Record{
+		Command: []string{exe, "-test.run=^TestRecordHelper$", "--", "wait", h.store.Dir, marker, pidFile},
+		Target:  "oci", Timeout: &timeout,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.gate.Deploy(ctx, "web", digest(1))
+		done <- err
+	}()
+	waitForFile(t, marker)
+	pidBytes, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("hook pid file: %v", err)
+	}
+	pid, err := strconv.Atoi(string(pidBytes))
+	if err != nil {
+		t.Fatalf("hook pid %q: %v", pidBytes, err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("deploy after cancellation: %v", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("deploy did not return after hook cancellation")
+	}
+	assertProcessGone(t, pid)
+}
+
+func TestRecordWaitDelayKillsGrandchild(t *testing.T) {
+	h := newHarness(t)
+	h.docker.imageInfo[digest(1)] = docker.ImageInfo{Revision: revision1}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "marker")
+	pidFile := filepath.Join(dir, "grandchild.pid")
+	timeout := config.Duration(10 * time.Second)
+	var hookLog bytes.Buffer
+	h.gate.Log = &hookLog
+	h.cfg.Record = &config.Record{
+		Command: []string{exe, "-test.run=^TestRecordHelper$", "--", "spawn-orphan", h.store.Dir, marker, pidFile},
+		Target:  strings.Repeat("x", 8<<20), Timeout: &timeout,
+	}
+	if _, err := h.gate.Deploy(context.Background(), "web", digest(1)); err != nil {
+		t.Fatal(err)
+	}
+	pidBytes, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("grandchild pid file: %v", err)
+	}
+	pid, err := strconv.Atoi(string(pidBytes))
+	if err != nil {
+		t.Fatalf("grandchild pid %q: %v", pidBytes, err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("grandchild wrote marker after stdin wait: %v", err)
+	}
+	if err := syscall.Kill(pid, 0); err == nil {
+		t.Fatalf("grandchild pid %d remains; hook log: %s", pid, hookLog.String())
+	}
+}
+
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", path)
+}
+
+func assertProcessGone(t *testing.T, pid int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("grandchild pid %d still exists (signal 0 error: %v)", pid, err)
+	}
 }
 
 func readRecord(t *testing.T, output string) map[string]any {

@@ -213,6 +213,7 @@ warning on shiftgate's stderr and preserve the operation result.
 The [example hook](examples/record/hk-record.sh) uses `jq` and `handoffkeep`
 to store the original payload under `deploy/<service>/<UTC yyyymmddThhmmssZ>`.
 Install it at the absolute path configured in `record.command` and make it executable.
+두 호스트에서 `shiftgate` 자체를 실행할 때는 같은 서비스 이름의 기록을 같은 초에 쓰면 경쟁이 남을 수 있으므로, 구분이 필요하면 서비스 이름을 다르게 지정하세요.
 
 ## Image layout and pull reports
 
