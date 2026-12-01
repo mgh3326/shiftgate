@@ -1,0 +1,65 @@
+package deploy
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/mgh3326/shiftgate/internal/state"
+	"golang.org/x/sys/unix"
+)
+
+// installDirectory makes the handle used by step 7 the authority for all
+// subsequent filesystem operations. Its methods accept leaf names.
+type installDirectory interface {
+	Close() error
+	Stat() (os.FileInfo, error)
+	OpenFile(name string, flags int, mode uint32) (*os.File, error)
+	Inode(name string) (state.BinaryInode, bool, error)
+	Rename(from, to string) error
+	Publish(from, to string) error
+	Remove(name string) error
+	Sync() error
+}
+
+type unixInstallDirectory struct{ *os.File }
+
+func openInstallDirectory(path string) (installDirectory, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open directory", Path: path, Err: err}
+	}
+	return unixInstallDirectory{os.NewFile(uintptr(fd), path)}, nil
+}
+
+func (d unixInstallDirectory) OpenFile(name string, flags int, mode uint32) (*os.File, error) {
+	if !filepath.IsLocal(name) || filepath.Base(name) != name {
+		return nil, fmt.Errorf("invalid install directory entry %q", name)
+	}
+	fd, err := unix.Openat(int(d.Fd()), name, flags|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, mode)
+	if err != nil {
+		return nil, &os.PathError{Op: "openat", Path: name, Err: err}
+	}
+	return os.NewFile(uintptr(fd), name), nil
+}
+
+func (d unixInstallDirectory) Inode(name string) (state.BinaryInode, bool, error) {
+	var stat unix.Stat_t
+	if err := unix.Fstatat(int(d.Fd()), name, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return state.BinaryInode{}, false, &os.PathError{Op: "fstatat", Path: name, Err: err}
+	}
+	return state.BinaryInode{Dev: uint64(stat.Dev), Ino: uint64(stat.Ino)}, stat.Mode&unix.S_IFMT == unix.S_IFREG, nil
+}
+
+func (d unixInstallDirectory) Rename(from, to string) error {
+	fd := int(d.Fd())
+	return unix.Renameat(fd, from, fd, to)
+}
+
+func (d unixInstallDirectory) Publish(from, to string) error {
+	return publishBinaryFile(int(d.Fd()), from, to)
+}
+
+func (d unixInstallDirectory) Remove(name string) error {
+	return unix.Unlinkat(int(d.Fd()), name, 0)
+}

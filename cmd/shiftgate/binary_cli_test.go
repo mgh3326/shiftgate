@@ -115,7 +115,7 @@ func TestCLIContainerManualHoldOutput(t *testing.T) {
 func TestCLIBinaryRejectsOverlappingFiles(t *testing.T) {
 	second := binaryEntry[strings.Index(binaryEntry, "  - name:"):]
 	second = strings.Replace(second, "name: tool", "name: other", 1)
-	for _, suffix := range []string{"tool", "tool.new", "tool.prev-v1.0.0-01234567", config.BinaryWorkPrefix("tool") + "01234567.bak"} {
+	for _, suffix := range []string{"tool", "tool.prev-v1.0.0-01234567", config.BinaryWorkPrefix("tool") + "01234567.backup", config.BinaryWorkPrefix("tool") + "01234567.stage"} {
 		t.Run(suffix, func(t *testing.T) {
 			entry := binaryEntry + strings.Replace(second, "/unused/tool", "/unused/"+suffix, 1)
 			code, out := binaryCLI(t, entry).run("status", "--json")

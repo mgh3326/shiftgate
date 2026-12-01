@@ -18,8 +18,10 @@ import (
 )
 
 type binaryFiles struct {
-	path  string
-	label string
+	path     string
+	label    string
+	dir      installDirectory
+	download string
 }
 
 var (
@@ -27,8 +29,8 @@ var (
 	errForeignBinaryFile = errors.New("file is not owned by this operation")
 )
 
-func openBinaryFiles(ctx context.Context, path string) (binaryFiles, error) {
-	files := binaryFiles{path: path}
+func openBinaryFiles(ctx context.Context, path string, dir installDirectory) (binaryFiles, error) {
+	files := binaryFiles{path: path, dir: dir}
 	_, err := os.Stat("/sys/fs/selinux/enforce")
 	if errors.Is(err, os.ErrNotExist) {
 		return files, nil
@@ -63,8 +65,12 @@ func binaryDigest(path string) (string, error) {
 		return "", err
 	}
 	defer f.Close()
+	return binaryFileDigest(f)
+}
+
+func binaryFileDigest(file io.Reader) (string, error) {
 	sum := sha256.New()
-	if _, err := io.Copy(sum, f); err != nil {
+	if _, err := io.Copy(sum, file); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(sum.Sum(nil)), nil
@@ -88,47 +94,81 @@ func verifyInstalledBinary(path, want string) error {
 	return nil
 }
 
-func (f binaryFiles) matches(ctx context.Context, path, sum string) (bool, error) {
-	actual, err := binaryDigest(path)
-	if err != nil || actual != sum {
-		return false, err
+func (f binaryFiles) open(path string) (*os.File, error) {
+	var file *os.File
+	var err error
+	if filepath.Dir(path) == filepath.Dir(f.path) {
+		file, err = f.dir.OpenFile(filepath.Base(path), os.O_RDONLY, 0)
+	} else if path == f.download {
+		file, err = os.Open(path)
+	} else {
+		return nil, fmt.Errorf("file %s is outside the install directory", path)
 	}
-	if f.label == "" || sum == "" {
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		file.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	return file, nil
+}
+
+func (f binaryFiles) digest(path string) (string, error) {
+	file, err := f.open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	return binaryFileDigest(file)
+}
+
+func contextMatches(ctx context.Context, file *os.File, label string) (bool, error) {
+	if label == "" {
 		return true, nil
 	}
-	if path == f.path {
-		err := f.verifyFinalContext(ctx)
-		return err == nil, nil
-	}
-	out, err := exec.CommandContext(ctx, "stat", "-c", "%C", "--", path).Output()
+	cmd := exec.CommandContext(ctx, "stat", "-Lc", "%C", "/proc/self/fd/3")
+	cmd.ExtraFiles = []*os.File{file}
+	out, err := cmd.Output()
 	if err != nil {
 		return false, fmt.Errorf("read SELinux context: %w", err)
 	}
-	return strings.TrimSpace(string(out)) == f.label, nil
+	return strings.TrimSpace(string(out)) == label, nil
 }
 
-func (f binaryFiles) verifyFinalContext(ctx context.Context) error {
-	if f.label != "" {
-		if err := exec.CommandContext(ctx, "matchpathcon", "-V", f.path).Run(); err != nil {
-			return fmt.Errorf("matchpathcon -V: %w", err)
-		}
+func (f binaryFiles) matches(ctx context.Context, path, sum string) (bool, error) {
+	file, err := f.open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return sum == "", nil
 	}
-	return nil
+	if err != nil {
+		return false, err
+	}
+	defer file.Close()
+	actual, err := binaryFileDigest(file)
+	if err != nil || actual != sum {
+		return false, err
+	}
+	return contextMatches(ctx, file, f.label)
 }
 
 func (f binaryFiles) copy(ctx context.Context, src string, dst *os.File, sum string) error {
-	info, err := os.Lstat(src)
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("%s is not a regular file", src)
-	}
-	in, err := os.Open(src)
+	in, err := f.open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
 	if _, err := io.Copy(dst, in); err != nil {
 		return err
 	}
@@ -147,14 +187,28 @@ func (f binaryFiles) copy(ctx context.Context, src string, dst *os.File, sum str
 		return err
 	}
 	if f.label != "" {
-		if err := exec.CommandContext(ctx, "chcon", f.label, dst.Name()).Run(); err != nil {
+		// Address the open inode, so a renamed parent cannot redirect chcon.
+		const fdPath = "/proc/self/fd/3"
+		cmd := exec.CommandContext(ctx, "chcon", "--dereference", f.label, fdPath)
+		cmd.ExtraFiles = []*os.File{dst}
+		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("chcon: %w", err)
 		}
+		if ok, err := contextMatches(ctx, dst, f.label); err != nil {
+			return err
+		} else if !ok {
+			return fmt.Errorf("staged file %s failed context verification", dst.Name())
+		}
 	}
-	if ok, err := f.matches(ctx, dst.Name(), sum); err != nil {
+	if _, err := dst.Seek(0, io.SeekStart); err != nil {
 		return err
-	} else if !ok {
-		return fmt.Errorf("staged file %s failed checksum or context verification", dst.Name())
+	}
+	got, err := binaryFileDigest(dst)
+	if err != nil {
+		return err
+	}
+	if got != sum {
+		return fmt.Errorf("staged file %s failed checksum verification", dst.Name())
 	}
 	return dst.Sync()
 }
@@ -166,11 +220,16 @@ func (f binaryFiles) matchesCopy(ctx context.Context, src, dst, sum string) (boo
 	if err != nil || !ok {
 		return false, err
 	}
-	srcInfo, err := os.Stat(src)
+	source, err := f.open(src)
 	if err != nil {
 		return false, err
 	}
-	file, err := os.Open(dst)
+	defer source.Close()
+	srcInfo, err := source.Stat()
+	if err != nil {
+		return false, err
+	}
+	file, err := f.open(dst)
 	if err != nil {
 		return false, err
 	}
@@ -191,21 +250,12 @@ func binaryInode(info os.FileInfo) state.BinaryInode {
 	return state.BinaryInode{Dev: uint64(stat.Dev), Ino: uint64(stat.Ino)}
 }
 
-func matchesInode(info os.FileInfo, want state.BinaryInode) bool {
-	return info.Mode().IsRegular() && binaryInode(info) == want
-}
-
-func ownedBinaryFile(path string, want *state.BinaryInode) bool {
-	info, err := os.Lstat(path)
-	return err == nil && want != nil && matchesInode(info, *want)
-}
-
 func keptBinaryPath(path, tag, sum string) string {
 	return path + ".prev-" + tag + "-" + sum[:min(8, len(sum))]
 }
 
-func backupWorkPath(p *state.BinaryIntent) string {
-	name := config.BinaryWorkPrefix(p.InstallPath) + p.OpID[:8] + ".bak"
+func binaryWorkPath(p *state.BinaryIntent, kind string) string {
+	name := config.BinaryWorkPrefix(p.InstallPath) + p.OpID[:8] + "." + kind
 	return filepath.Join(filepath.Dir(p.InstallPath), name)
 }
 
@@ -213,7 +263,11 @@ func (r *binaryRun) openInstallDir() error {
 	if err := config.ValidateBinaryFile(r.path); err != nil {
 		return fmt.Errorf("%w: %v", errInstallDirChanged, err)
 	}
-	root, err := os.OpenRoot(filepath.Dir(r.path))
+	opener := r.binaryOpenDir
+	if opener == nil {
+		opener = openInstallDirectory
+	}
+	root, err := opener(filepath.Dir(r.path))
 	if err != nil {
 		return err
 	}
@@ -225,7 +279,7 @@ func (r *binaryRun) checkInstallDir() error {
 	if err := config.ValidateBinaryFile(r.path); err != nil {
 		return fmt.Errorf("%w: %v", errInstallDirChanged, err)
 	}
-	before, err := r.root.Stat(".")
+	before, err := r.root.Stat()
 	if err != nil {
 		return err
 	}
@@ -237,36 +291,54 @@ func (r *binaryRun) checkInstallDir() error {
 }
 
 func (r *binaryRun) createBinaryWork(p *state.BinaryIntent, path string, staged bool) (*os.File, error) {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if _, _, err := r.root.Inode(filepath.Base(path)); err == nil {
+		return nil, fmt.Errorf("%w: %s", errForeignBinaryFile, path)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	work := &state.BinaryWork{Path: path}
+	if staged {
+		p.Staged, p.CreatedTarget, p.StagedComplete = work, false, false
+	} else {
+		p.BackupWork = work
+	}
+	if err := r.saveIntent(p); err != nil {
+		return nil, err
+	}
+	file, err := r.root.OpenFile(filepath.Base(path), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if errors.Is(err, os.ErrExist) {
 		return nil, fmt.Errorf("%w: %s", errForeignBinaryFile, path)
 	}
 	if err != nil {
 		return nil, err
 	}
+	transferred := false
+	defer func() {
+		if !transferred {
+			file.Close()
+		}
+	}()
+	if staged {
+		r.checkpoint(checkpointStageCreated)
+	}
 	info, err := file.Stat()
 	if err != nil {
-		file.Close()
 		return nil, err
 	}
-	work := &state.BinaryWork{Path: path, Inode: binaryInode(info)}
-	if staged {
-		p.Staged, p.CreatedTarget, p.StagedComplete = work, true, false
-	} else {
-		p.BackupWork = work
-	}
+	work.Inode = binaryInode(info)
+	p.CreatedTarget = p.CreatedTarget || staged
 	if err := r.saveIntent(p); err != nil {
-		file.Close()
 		return nil, err
 	}
+	transferred = true
 	return file, nil
 }
 
 func (r *binaryRun) keepBinary(ctx context.Context, f binaryFiles, p *state.BinaryIntent) error {
 	prev := p.Previous
-	if _, err := os.Lstat(prev.Path); err == nil {
+	if _, _, err := r.root.Inode(filepath.Base(prev.Path)); err == nil {
 		for _, known := range r.cur.Kept {
-			if known.Path == prev.Path && known.SHA256 == prev.SHA256 && ownedBinaryFile(prev.Path, known.Inode) {
+			if known.Path == prev.Path && known.SHA256 == prev.SHA256 && r.ownedInstallFile(prev.Path, known.Inode) {
 				ok, err := f.matchesCopy(ctx, f.path, prev.Path, prev.SHA256)
 				if err != nil {
 					return err
@@ -281,7 +353,7 @@ func (r *binaryRun) keepBinary(ctx context.Context, f binaryFiles, p *state.Bina
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	dst, err := r.createBinaryWork(p, backupWorkPath(p), false)
+	dst, err := r.createBinaryWork(p, binaryWorkPath(p, "backup"), false)
 	if err != nil {
 		return err
 	}
@@ -296,13 +368,25 @@ func (r *binaryRun) keepBinary(ctx context.Context, f binaryFiles, p *state.Bina
 	if err := r.saveIntent(p); err != nil {
 		return err
 	}
-	if err := publishBinaryBackup(p.BackupWork.Path, prev.Path); err != nil {
+	return r.publishWork(p.BackupWork, prev.Path)
+}
+
+func (r *binaryRun) ownedInstallFile(path string, want *state.BinaryInode) bool {
+	got, regular, err := r.root.Inode(filepath.Base(path))
+	return err == nil && regular && want != nil && got == *want
+}
+
+func (r *binaryRun) publishWork(work *state.BinaryWork, path string) error {
+	if !r.ownedInstallFile(work.Path, &work.Inode) {
+		return fmt.Errorf("%w: %s", errForeignBinaryFile, work.Path)
+	}
+	if err := r.root.Publish(filepath.Base(work.Path), filepath.Base(path)); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return fmt.Errorf("%w: %s", errForeignBinaryFile, prev.Path)
+			return fmt.Errorf("%w: %s", errForeignBinaryFile, path)
 		}
 		return err
 	}
-	return syncBinaryDir(prev.Path)
+	return r.syncInstallDir()
 }
 
 func (r *binaryRun) removeOwnedWork(work *state.BinaryWork) error {
@@ -310,25 +394,25 @@ func (r *binaryRun) removeOwnedWork(work *state.BinaryWork) error {
 		return nil
 	}
 	name := filepath.Base(work.Path)
-	info, err := r.root.Lstat(name)
+	inode, regular, err := r.root.Inode(name)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if !matchesInode(info, work.Inode) {
+	if !regular || inode != work.Inode {
+		r.logf("%s: leaving work file without a matching journaled inode: %s", r.bin.Name, work.Path)
 		return nil
 	}
 	if err := r.root.Remove(name); err != nil {
 		return err
 	}
-	dir, err := r.root.Open(".")
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return dir.Sync()
+	return r.syncInstallDir()
+}
+
+func (r *binaryRun) syncInstallDir() error {
+	return r.root.Sync()
 }
 
 // activate rechecks both the installed and staged files immediately before
@@ -338,15 +422,15 @@ func (r *binaryRun) activate(ctx context.Context, f binaryFiles, sum string, p *
 	if err != nil || ok {
 		return false, err
 	}
-	ok, err = f.matches(ctx, f.path+".new", sum)
+	if !p.StagedComplete || p.Staged == nil || !r.ownedInstallFile(p.Staged.Path, &p.Staged.Inode) {
+		return false, errors.New("staged file is incomplete or does not belong to this operation")
+	}
+	ok, err = f.matches(ctx, p.Staged.Path, sum)
 	if err != nil {
 		return false, err
 	}
 	if !ok {
 		return false, errors.New("staged file failed checksum or context verification")
-	}
-	if !p.StagedComplete || p.Staged == nil || !ownedBinaryFile(f.path+".new", &p.Staged.Inode) {
-		return false, errors.New("staged file is incomplete or does not belong to this operation")
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -354,21 +438,21 @@ func (r *binaryRun) activate(ctx context.Context, f binaryFiles, sum string, p *
 	if err := r.checkInstallDir(); err != nil {
 		return false, err
 	}
-	if err := os.Rename(f.path+".new", f.path); err != nil {
+	if err := r.root.Rename(filepath.Base(p.Staged.Path), filepath.Base(f.path)); err != nil {
 		return false, err
 	}
-	if err := syncBinaryDir(f.path); err != nil {
+	if p.Phase == state.BinaryRollingBack {
+		r.checkpoint(checkpointRestoreRenamed)
+	}
+	if err := r.syncInstallDir(); err != nil {
 		return true, err
 	}
-	if err := f.verifyFinalContext(ctx); err != nil {
-		return true, err
-	}
-	actual, err := binaryDigest(f.path)
+	ok, err = f.matches(ctx, f.path, sum)
 	if err != nil {
 		return true, err
 	}
-	if actual != sum {
-		return true, errors.New("installed file failed checksum verification")
+	if !ok {
+		return true, errors.New("installed file failed checksum or context verification")
 	}
 	return true, nil
 }

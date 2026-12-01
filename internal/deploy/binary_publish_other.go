@@ -2,11 +2,11 @@
 
 package deploy
 
-import "os"
+import "golang.org/x/sys/unix"
 
-func publishBinaryBackup(work, kept string) error {
-	if err := os.Link(work, kept); err != nil {
+func publishBinaryFile(fd int, work, dest string) error {
+	if err := unix.Linkat(fd, work, fd, dest, 0); err != nil {
 		return err
 	}
-	return os.Remove(work)
+	return unix.Unlinkat(fd, work, 0)
 }

@@ -179,12 +179,9 @@ func BinaryWorkPrefix(path string) string {
 }
 
 var keptSuffixRE = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{8}$`)
-var workSuffixRE = regexp.MustCompile(`^[0-9a-f]{8}\.bak$`)
+var workSuffixRE = regexp.MustCompile(`^[0-9a-f]{8}\.(backup|stage|restore)$`)
 
 func binarySidecarOf(path, installed string) bool {
-	if path == installed+".new" {
-		return true
-	}
 	if suffix, ok := strings.CutPrefix(path, installed+".prev-"); ok && keptSuffixRE.MatchString(suffix) {
 		return true
 	}

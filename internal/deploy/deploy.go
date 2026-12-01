@@ -88,6 +88,7 @@ type Gate struct {
 	// GitHubWebBaseURL defaults to https://github.com.
 	GitHubWebBaseURL string
 	binaryCheckpoint func(binaryCheckpoint)
+	binaryOpenDir    func(string) (installDirectory, error)
 	Log              io.Writer
 	Now              func() time.Time
 

@@ -26,10 +26,12 @@ type BinaryResult struct {
 type binaryCheckpoint string
 
 const (
-	checkpointStaging    binaryCheckpoint = "staging"
-	checkpointStarting   binaryCheckpoint = "starting"
-	checkpointSwitched   binaryCheckpoint = "switched"
-	checkpointFinalizing binaryCheckpoint = "finalizing"
+	checkpointStaging        binaryCheckpoint = "staging"
+	checkpointStarting       binaryCheckpoint = "starting"
+	checkpointSwitched       binaryCheckpoint = "switched"
+	checkpointFinalizing     binaryCheckpoint = "finalizing"
+	checkpointStageCreated   binaryCheckpoint = "stage_created"
+	checkpointRestoreRenamed binaryCheckpoint = "restore_renamed"
 )
 
 type binaryRun struct {
@@ -37,7 +39,7 @@ type binaryRun struct {
 	bin  *config.Binary
 	cur  *state.BinaryState
 	path string
-	root *os.Root
+	root installDirectory
 }
 
 func (g *Gate) beginBinary(name string) (*binaryRun, *state.Lock, error) {
@@ -261,7 +263,10 @@ func (r *binaryRun) install(ctx context.Context, p *state.BinaryIntent) (*Binary
 	}
 	r.checkpoint(checkpointStaging)
 
-	files, err := openBinaryFiles(ctx, f.path)
+	if err := r.checkInstallDir(); err != nil {
+		return nil, r.finishFailure(ctx, p, "stage_failed", "7", "staging", err)
+	}
+	files, err := openBinaryFiles(ctx, f.path, r.root)
 	if err == nil {
 		f = files
 		err = r.stage(ctx, f, p)
@@ -286,6 +291,9 @@ func (r *binaryRun) install(ctx context.Context, p *state.BinaryIntent) (*Binary
 		r.checkpoint(checkpointSwitched)
 	}
 	if err == nil {
+		if err := r.checkInstallDir(); err != nil {
+			return nil, r.recoveryError("%v", err)
+		}
 		err = r.checkVersion(ctx, p, f.path)
 	}
 	if err != nil {
@@ -293,6 +301,9 @@ func (r *binaryRun) install(ctx context.Context, p *state.BinaryIntent) (*Binary
 			return nil, r.finishFailure(ctx, p, "start_failed", "8", "version", err)
 		}
 		return nil, r.restore(ctx, p, err)
+	}
+	if err := r.syncInstallDir(); err != nil {
+		return nil, r.recoveryError("sync install directory: %v", err)
 	}
 	r.rememberBackup(p)
 	if p.Previous != nil && p.Op == "rollback" {
@@ -316,24 +327,23 @@ func (r *binaryRun) install(ctx context.Context, p *state.BinaryIntent) (*Binary
 }
 
 func (r *binaryRun) stage(ctx context.Context, files binaryFiles, p *state.BinaryIntent) error {
+	if p.Op != "rollback" {
+		files.download = r.downloadPath(p.Candidate.Tag)
+	}
 	previousSum := ""
 	if p.Previous != nil {
 		previousSum = p.Previous.SHA256
 	}
-	actual, err := binaryDigest(files.path)
+	actual, err := files.digest(files.path)
 	if err != nil {
 		return err
 	}
 	if actual != previousSum {
 		return errors.New("installed file does not match state")
 	}
-	if p.Op == "rollback" && !ownedBinaryFile(p.Candidate.Path, p.Candidate.Inode) {
+	if p.Op == "rollback" && (filepath.Dir(p.Candidate.Path) != filepath.Dir(files.path) ||
+		!r.ownedInstallFile(p.Candidate.Path, p.Candidate.Inode)) {
 		return fmt.Errorf("%w: %s", errForeignBinaryFile, p.Candidate.Path)
-	}
-	if _, err := os.Lstat(files.path + ".new"); err == nil {
-		return fmt.Errorf("%w: %s.new", errForeignBinaryFile, files.path)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
 	}
 	if p.Previous != nil {
 		if err := r.keepBinary(ctx, files, p); err != nil {
@@ -344,26 +354,40 @@ func (r *binaryRun) stage(ctx context.Context, files binaryFiles, p *state.Binar
 }
 
 func (r *binaryRun) ensureStaged(ctx context.Context, files binaryFiles, p *state.BinaryIntent, target state.BinaryRelease) error {
-	staged := files.path + ".new"
-	if info, err := os.Lstat(staged); err == nil {
-		if p.Staged == nil || !matchesInode(info, p.Staged.Inode) {
-			return fmt.Errorf("%w: %s", errForeignBinaryFile, staged)
-		}
-		if p.StagedComplete {
-			if ok, err := files.matchesCopy(ctx, target.Path, staged, target.SHA256); err != nil || ok {
-				return err
-			}
-		}
-		if err := r.removeOwnedWork(p.Staged); err != nil {
-			return err
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
 	if ok, err := files.matches(ctx, files.path, target.SHA256); err != nil || ok {
 		return err
 	}
-	dst, err := r.createBinaryWork(p, staged, true)
+	kind := "stage"
+	if p.Phase == state.BinaryRollingBack {
+		kind = "restore"
+	}
+	path := binaryWorkPath(p, kind)
+	if p.Staged != nil && p.Staged.Path == path {
+		name := filepath.Base(path)
+		inode, regular, err := r.root.Inode(name)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+		case err != nil:
+			return err
+		case !regular || (p.Staged.Inode != (state.BinaryInode{}) && p.Staged.Inode != inode):
+			return fmt.Errorf("%w: %s", errForeignBinaryFile, path)
+		default:
+			if p.StagedComplete {
+				if ok, err := files.matchesCopy(ctx, target.Path, path, target.SHA256); err != nil || ok {
+					return err
+				}
+			}
+			// The durable reservation permits this same operation to
+			// retry an exclusive create whose inode was never saved.
+			if err := r.root.Remove(name); err != nil {
+				return err
+			}
+			if err := r.syncInstallDir(); err != nil {
+				return err
+			}
+		}
+	}
+	dst, err := r.createBinaryWork(p, path, true)
 	if err != nil {
 		return err
 	}
@@ -374,7 +398,7 @@ func (r *binaryRun) ensureStaged(ctx context.Context, files binaryFiles, p *stat
 	if err := dst.Close(); err != nil {
 		return err
 	}
-	if err := syncBinaryDir(staged); err != nil {
+	if err := r.syncInstallDir(); err != nil {
 		return err
 	}
 	p.StagedComplete = true
@@ -383,7 +407,7 @@ func (r *binaryRun) ensureStaged(ctx context.Context, files binaryFiles, p *stat
 
 func (r *binaryRun) rememberBackup(p *state.BinaryIntent) {
 	prev := p.Previous
-	if prev == nil || !ownedBinaryFile(prev.Path, prev.Inode) {
+	if prev == nil || prev.Inode == nil || !r.ownedInstallFile(prev.Path, prev.Inode) {
 		return
 	}
 	r.cur.Kept = slices.DeleteFunc(r.cur.Kept, func(kept state.BinaryRelease) bool { return kept.Path == prev.Path })
@@ -396,7 +420,7 @@ func (r *binaryRun) prune(ctx context.Context) {
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.bin.Timeout.D())
 	defer cancel()
-	files, err := openBinaryFiles(ctx, r.path)
+	files, err := openBinaryFiles(ctx, r.path, r.root)
 	if err != nil {
 		r.logf("%s: prune kept binaries: %v", r.bin.Name, err)
 		return
@@ -410,7 +434,7 @@ func (r *binaryRun) prune(ctx context.Context) {
 			remaining = append(remaining, kept)
 			continue
 		}
-		sum, err := binaryDigest(kept.Path)
+		sum, err := files.digest(kept.Path)
 		if err == nil && sum == "" {
 			continue // already removed before a crash
 		}
@@ -422,8 +446,8 @@ func (r *binaryRun) prune(ctx context.Context) {
 			}
 		}
 		if err == nil {
-			if ownedBinaryFile(kept.Path, kept.Inode) {
-				err = removeSyncedFile(kept.Path)
+			if r.ownedInstallFile(kept.Path, kept.Inode) {
+				err = r.removeOwnedWork(&state.BinaryWork{Path: kept.Path, Inode: *kept.Inode})
 			} else {
 				err = fmt.Errorf("%w: %s", errForeignBinaryFile, kept.Path)
 			}
@@ -505,6 +529,11 @@ func (r *binaryRun) finish(ctx context.Context, p *state.BinaryIntent) error {
 	for _, work := range []*state.BinaryWork{p.Staged, p.BackupWork} {
 		if err := r.removeOwnedWork(work); err != nil {
 			return r.recoveryError("remove operation files: %v", err)
+		}
+	}
+	if r.root != nil {
+		if err := r.syncInstallDir(); err != nil {
+			return r.recoveryError("sync install directory before clearing intent: %v", err)
 		}
 	}
 	r.removeDownload(p)

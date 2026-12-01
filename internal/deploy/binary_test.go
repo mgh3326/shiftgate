@@ -313,7 +313,7 @@ func TestBinaryFailures(t *testing.T) {
 			case "version":
 				f.release(f.latest, binaryScript("v9.9.9"))
 			case "stage":
-				f.write(f.path+".new", "foreign staging file", 0o600)
+				f.write(f.keptPath("v1.0.0"), "foreign staging file", 0o600)
 			case "final_version":
 				f.release(f.latest, "#!/bin/sh\ncase \"$0\" in */tool) exit 5;; esac\necho v1.1.0\n")
 			}
@@ -340,7 +340,7 @@ func TestBinaryFailures(t *testing.T) {
 					t.Fatalf("wrong failure step: %s", lines[0])
 				}
 			}
-			if tc.name == "stage" && f.read(f.path+".new") != "foreign staging file" {
+			if tc.name == "stage" && f.read(f.keptPath("v1.0.0")) != "foreign staging file" {
 				t.Fatal("stage failure removed a target it didn't create")
 			}
 			path := filepath.Join(f.gate.Store.Dir, "tool", "dl", f.latest, "tool_"+f.latest)
@@ -398,7 +398,11 @@ func TestBinaryRecover(t *testing.T) {
 			if (tc.hold != "" && (s.Hold == nil || s.Hold.Reason != tc.hold)) || (tc.hold == "" && s.Hold != nil) {
 				t.Fatalf("unexpected hold: %+v", s.Hold)
 			}
-			for _, path := range []string{f.path + ".new", download} {
+			paths := []string{f.path + ".new", download}
+			if pending.Staged != nil {
+				paths = append(paths, pending.Staged.Path)
+			}
+			for _, path := range paths {
 				if _, err := os.Stat(path); !os.IsNotExist(err) {
 					t.Fatalf("file %s remains: %v", path, err)
 				}
@@ -564,7 +568,7 @@ func TestBinaryHostLockCoversStageAndFinalize(t *testing.T) {
 		observed = append(observed, point)
 	}
 	f.follow(0, FollowDeployed, "")
-	if len(observed) != 4 {
+	if len(observed) != 5 {
 		t.Fatalf("expected every checkpoint under the host lock: %v", observed)
 	}
 }
@@ -686,7 +690,7 @@ func TestBinaryRecoverRepairsIncompleteStagedMode(t *testing.T) {
 	if err := f.gate.Store.SaveBinary("tool", s); err != nil {
 		t.Fatal(err)
 	}
-	stage := f.path + ".new"
+	stage := binaryWorkPath(s.Pending, "restore")
 	f.write(stage, f.assets["v1.0.0"], 0o600)
 	info, err := os.Stat(stage)
 	if err != nil {
@@ -799,7 +803,7 @@ func TestBinaryRecoverPreservesForeignStageAfterCreateRace(t *testing.T) {
 	crashBinaryAt(t, f, checkpointStarting)
 	// Keep the original inode alive so the replacement cannot accidentally
 	// acquire its inode number from the filesystem.
-	path := f.path + ".new"
+	path := f.state().Pending.Staged.Path
 	if err := os.Rename(path, path+".moved"); err != nil {
 		t.Fatal(err)
 	}
@@ -913,23 +917,252 @@ func TestBinaryFailedExplicitDeployPreservesHold(t *testing.T) {
 	f.follow(0, FollowHeld, "rolled_back")
 }
 
+type checkedInstallDirectory struct {
+	installDirectory
+	sync func() error
+	open func(string)
+}
+
+func (d checkedInstallDirectory) Sync() error {
+	if d.sync != nil {
+		return d.sync()
+	}
+	return d.installDirectory.Sync()
+}
+
+func (d checkedInstallDirectory) OpenFile(name string, flags int, mode uint32) (*os.File, error) {
+	if d.open != nil {
+		d.open(name)
+	}
+	return d.installDirectory.OpenFile(name, flags, mode)
+}
+
 func TestBinaryAbsentRestoreRequiresDirectorySync(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("requires a user subject to directory permission checks")
-	}
 	f := newReleaseFixture(t)
-	dir := filepath.Join(filepath.Dir(f.path), "bin")
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	f.path = filepath.Join(dir, "tool")
-	defer os.Chmod(dir, 0o700)
-	if err := os.Chmod(dir, 0o300); err != nil {
-		t.Fatal(err)
-	}
 	p := &state.BinaryIntent{InstallPath: f.path}
-	r := binaryRun{Gate: f.gate, bin: f.gate.Cfg.Binary("tool"), path: f.path}
+	dir, err := openInstallDirectory(filepath.Dir(f.path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	r := binaryRun{Gate: f.gate, bin: f.gate.Cfg.Binary("tool"), path: f.path,
+		root: checkedInstallDirectory{installDirectory: dir, sync: func() error { return os.ErrPermission }}}
 	if err := r.restorePrevious(t.Context(), p); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("absent restore with an unsyncable install directory = %v, want permission error", err)
+	}
+}
+
+func TestBinaryStageJournalFailureLeavesPublicNameFree(t *testing.T) {
+	f := newReleaseFixture(t)
+	r, lock, err := f.gate.beginBinary("tool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Unlock()
+	if err := r.openInstallDir(); err != nil {
+		t.Fatal(err)
+	}
+	defer r.root.Close()
+	ctx := t.Context()
+	files, err := openBinaryFiles(ctx, f.path, r.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := f.path + "-source"
+	body := f.assets[f.latest]
+	f.write(source, body, 0o751)
+	target := state.BinaryRelease{Path: source, SHA256: testSum(body)}
+	p := state.BinaryIntent{OpID: state.NewOpID(), InstallPath: f.path, Phase: state.BinaryRollingBack}
+	if err := r.saveIntent(&p); err != nil {
+		t.Fatal(err)
+	}
+	unpublished := p
+	// Fail the journal write after exclusive creation. Recovery sees only
+	// the old intent, as it would if the process died in that window.
+	dir := f.gate.Store.Dir
+	if err := os.Rename(dir, dir+"-away"); err != nil {
+		t.Fatal(err)
+	}
+	err = r.ensureStaged(ctx, files, &unpublished, target)
+	if restoreErr := os.Rename(dir+"-away", dir); restoreErr != nil {
+		t.Fatal(restoreErr)
+	}
+	if err == nil {
+		t.Fatal("staging succeeded without a writable journal")
+	}
+	stage := f.path + ".new"
+	if _, err := os.Lstat(stage); !os.IsNotExist(err) {
+		t.Fatalf("uncommitted work occupied the public stage: %v", err)
+	}
+	if err := r.ensureStaged(ctx, files, &p, target); err != nil {
+		t.Fatalf("recreating the stage from the durable intent: %v", err)
+	}
+	if f.read(p.Staged.Path) != body {
+		t.Fatal("retried stage did not contain the candidate")
+	}
+	if _, err := os.Lstat(stage); !os.IsNotExist(err) {
+		t.Fatalf("retry created a public stage: %v", err)
+	}
+}
+
+func TestBinaryStageDoesNotWriteReplacementDirectory(t *testing.T) {
+	for _, checkpoint := range []binaryCheckpoint{checkpointStaging, checkpointStageCreated} {
+		t.Run(string(checkpoint), func(t *testing.T) {
+			f := newReleaseFixture(t)
+			dir := filepath.Join(filepath.Dir(f.path), "bin")
+			other, moved := dir+"-other", dir+"-moved"
+			for _, path := range []string{dir, other} {
+				if err := os.Mkdir(path, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.path = filepath.Join(dir, "tool")
+			f.gate.Cfg.Binary("tool").Layout.File = f.path
+			f.old()
+			f.write(filepath.Join(other, "tool"), f.assets["v1.0.0"], 0o751)
+			f.gate.binaryCheckpoint = func(point binaryCheckpoint) {
+				if point != checkpoint {
+					return
+				}
+				if err := os.Rename(dir, moved); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(other, dir); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := f.gate.FollowBinary(t.Context(), "tool")
+			if ExitCode(err) != 1 || !strings.Contains(err.Error(), "install directory changed during the run") {
+				t.Fatalf("follow = %v, want install directory change", err)
+			}
+			for _, path := range []string{f.path + ".new", f.keptPath("v1.0.0"), filepath.Join(moved, "tool.new")} {
+				if _, err := os.Lstat(path); !os.IsNotExist(err) {
+					t.Errorf("unexpected file %s after abort: %v", path, err)
+				}
+			}
+			if f.read(f.path) != f.assets["v1.0.0"] || f.state().Pending != nil || f.state().Hold != nil {
+				t.Fatal("directory replacement changed the installed binary, left an intent, or held the release")
+			}
+		})
+	}
+}
+
+func TestBinaryAlreadyRestoredRequiresDirectorySync(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.old()
+	f.release(f.latest, "#!/bin/sh\ncase \"$0\" in */tool) exit 5;; esac\necho v1.1.0\n")
+	crashBinaryAt(t, f, checkpointRestoreRenamed)
+	if got := f.read(f.path); got != f.assets["v1.0.0"] {
+		t.Fatalf("rollback rename did not restore the old bytes: %q", got)
+	}
+	pending := f.state().Pending
+	if pending.Phase != state.BinaryRollingBack {
+		t.Fatalf("phase = %s, want rolling_back", pending.Phase)
+	}
+	failSync, syncs := true, 0
+	f.gate.binaryOpenDir = func(path string) (installDirectory, error) {
+		dir, err := openInstallDirectory(path)
+		if err != nil {
+			return nil, err
+		}
+		return checkedInstallDirectory{installDirectory: dir, sync: func() error {
+			syncs++
+			if f.state().Pending == nil {
+				t.Fatal("cleared intent before directory sync")
+			}
+			if failSync {
+				return os.ErrPermission
+			}
+			return dir.Sync()
+		}}, nil
+	}
+	if _, err := f.gate.RecoverBinary(t.Context(), "tool"); ExitCode(err) != 3 || syncs == 0 || f.state().Pending == nil {
+		t.Fatalf("recover after sync failure = %v; syncs=%d", err, syncs)
+	}
+	failSync = false
+	if _, err := f.gate.RecoverBinary(t.Context(), "tool"); ExitCode(err) != 1 {
+		t.Fatalf("recover after sync restored = %v, want exit 1", err)
+	}
+	f.assertInstalled("v1.0.0")
+}
+
+func TestBinaryCrashBetweenExclusiveCreateAndInodeJournal(t *testing.T) {
+	for _, phase := range []state.BinaryPhase{state.BinaryStaging, state.BinaryRollingBack} {
+		t.Run(string(phase), func(t *testing.T) {
+			f := newReleaseFixture(t)
+			f.old()
+			public := f.path + ".new"
+			f.write(public, "independent file", 0o600)
+			if phase == state.BinaryRollingBack {
+				f.release(f.latest, "#!/bin/sh\ncase \"$0\" in */tool) exit 5;; esac\necho v1.1.0\n")
+			}
+			var diagnostics strings.Builder
+			f.gate.Log = &diagnostics
+			f.gate.binaryCheckpoint = func(point binaryCheckpoint) {
+				if point == checkpointStageCreated && f.state().Pending.Phase == phase {
+					panic(point)
+				}
+			}
+			func() {
+				defer func() {
+					if got := recover(); got != checkpointStageCreated {
+						t.Fatalf("did not stop between create and inode journal: %v", got)
+					}
+				}()
+				f.gate.FollowBinary(t.Context(), "tool")
+			}()
+			f.gate.binaryCheckpoint = nil
+			p := f.state().Pending
+			if p.Staged == nil || p.Staged.Inode != (state.BinaryInode{}) || p.StagedComplete || f.read(p.Staged.Path) != "" {
+				t.Fatalf("expected an empty, reserved private file: %+v", p)
+			}
+			if _, err := f.gate.RecoverBinary(t.Context(), "tool"); ExitCode(err) != 1 {
+				t.Fatalf("recover = %v, want exit 1", err)
+			}
+			f.assertInstalled("v1.0.0")
+			if f.read(public) != "independent file" || !strings.Contains(diagnostics.String(), p.Staged.Path) {
+				t.Fatal("recover used the public file or omitted the private-file diagnostic")
+			}
+			if phase == state.BinaryStaging {
+				if _, err := f.gate.DeployBinary(t.Context(), "tool", f.latest); err != nil {
+					t.Fatalf("next explicit deploy: %v", err)
+				}
+				if f.read(public) != "independent file" {
+					t.Fatal("next deploy modified the public file")
+				}
+			}
+		})
+	}
+}
+
+func TestBinaryInstallUsesOneRelativeDirectoryHandle(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.old()
+	handles, opens := 0, map[string]int{}
+	f.gate.binaryOpenDir = func(path string) (installDirectory, error) {
+		handles++
+		if path != filepath.Dir(f.path) {
+			t.Fatalf("opened unexpected install directory %q", path)
+		}
+		dir, err := openInstallDirectory(path)
+		if err != nil {
+			return nil, err
+		}
+		return checkedInstallDirectory{installDirectory: dir, open: func(name string) {
+			if filepath.IsAbs(name) || filepath.Base(name) != name {
+				t.Fatalf("install directory opened a non-leaf name %q", name)
+			}
+			opens[name]++
+		}}, nil
+	}
+	f.follow(0, FollowDeployed, "")
+	f.assertInstalled(f.latest)
+	var stage, backup bool
+	for name := range opens {
+		stage = stage || strings.HasSuffix(name, ".stage")
+		backup = backup || strings.HasSuffix(name, ".backup")
+	}
+	if handles != 1 || !stage || !backup || opens[filepath.Base(f.path)] < 3 {
+		t.Fatalf("install handles=%d, relative opens=%v", handles, opens)
 	}
 }

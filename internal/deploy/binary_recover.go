@@ -43,6 +43,10 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 		return nil, lockErr(err)
 	}
 	defer host.Unlock()
+	if err := r.openInstallDir(); err != nil {
+		return nil, r.recoveryError("%v", err)
+	}
+	defer r.root.Close()
 	if p == nil {
 		// A failed attempt can leave a verified copy of the current
 		// binary for a later attempt. Only a successful commit prunes.
@@ -51,22 +55,22 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 		}
 		return r.result("idle", r.cur.InstalledTag, ""), nil
 	}
-	if err := r.openInstallDir(); err != nil {
-		return nil, r.recoveryError("%v", err)
-	}
-	defer r.root.Close()
 	for _, work := range []*state.BinaryWork{p.Staged, p.BackupWork} {
 		if work == nil {
 			continue
 		}
-		info, err := r.root.Lstat(filepath.Base(work.Path))
+		inode, regular, err := r.root.Inode(filepath.Base(work.Path))
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
 			return nil, r.recoveryError("inspect journaled file %s: %v", work.Path, err)
 		}
-		if !matchesInode(info, work.Inode) {
+		if work.Inode == (state.BinaryInode{}) {
+			r.logf("%s: work file has no journaled inode: %s", r.bin.Name, work.Path)
+			continue
+		}
+		if !regular || inode != work.Inode {
 			return nil, r.recoveryError("journaled file was replaced: %s", work.Path)
 		}
 	}
@@ -74,7 +78,7 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 	case state.BinaryStaging:
 		return nil, r.finishFailure(ctx, p, "interrupted", "7", "staging", errors.New("staging interrupted"))
 	case state.BinaryStarting:
-		sum, err := binaryDigest(p.InstallPath)
+		sum, err := (binaryFiles{path: p.InstallPath, dir: r.root}).digest(p.InstallPath)
 		if err != nil {
 			return nil, r.recoveryError("identify installed file: %v", err)
 		}
@@ -107,7 +111,14 @@ func (r *binaryRun) finishFailure(ctx context.Context, p *state.BinaryIntent, re
 	if !errors.Is(cause, errForeignBinaryFile) && !errors.Is(cause, errInstallDirChanged) {
 		r.cur.Hold = &state.BinaryHold{Tag: p.Tag, Reason: reason, At: r.now()}
 	}
-	r.rememberBackup(p)
+	if r.root != nil {
+		if err := r.syncInstallDir(); err != nil {
+			return r.recoveryError("sync install directory before finishing failure: %v", err)
+		}
+	}
+	if !errors.Is(cause, errInstallDirChanged) {
+		r.rememberBackup(p)
+	}
 	p.Phase = state.BinaryRollbackFinalizing
 	if err := r.prepareRecord(p, "failure", reason, step, name); err != nil {
 		return r.recoveryError("%s: save failure: %v", reason, err)
@@ -122,8 +133,10 @@ func (r *binaryRun) restore(ctx context.Context, p *state.BinaryIntent, cause er
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.bin.Timeout.D())
 	defer cancel()
 	if p.Phase != state.BinaryRollingBack {
-		// The forward rename consumed .new. Invalidate its completion
-		// before the same pathname can be used for a restore.
+		if err := r.syncInstallDir(); err != nil {
+			return r.recoveryError("sync install directory before rollback: %v", err)
+		}
+		// Retain the promoted inode before reserving a restore work file.
 		p.StagedComplete = false
 		if p.Staged != nil {
 			p.RestoreFrom = &p.Staged.Inode
@@ -153,11 +166,11 @@ func (r *binaryRun) restore(ctx context.Context, p *state.BinaryIntent, cause er
 }
 
 func (r *binaryRun) restorePrevious(ctx context.Context, p *state.BinaryIntent) error {
-	files, err := openBinaryFiles(ctx, p.InstallPath)
+	files, err := openBinaryFiles(ctx, p.InstallPath, r.root)
 	if err != nil {
 		return err
 	}
-	sum, err := binaryDigest(files.path)
+	sum, err := files.digest(files.path)
 	if err != nil {
 		return err
 	}
@@ -166,12 +179,15 @@ func (r *binaryRun) restorePrevious(ctx context.Context, p *state.BinaryIntent) 
 		case "":
 			// A prior restore may have unlinked the file and stopped
 			// before syncing the install directory.
-			return syncBinaryDir(files.path)
+			return r.syncInstallDir()
 		case p.Candidate.SHA256:
-			if p.RestoreFrom == nil || !ownedBinaryFile(files.path, p.RestoreFrom) {
+			if p.RestoreFrom == nil || !r.ownedInstallFile(files.path, p.RestoreFrom) {
 				return fmt.Errorf("%w: %s", errForeignBinaryFile, files.path)
 			}
-			return removeSyncedFile(files.path)
+			if err := r.root.Remove(filepath.Base(files.path)); err != nil {
+				return err
+			}
+			return r.syncInstallDir()
 		default:
 			return errors.New("installed file changed before restore")
 		}
@@ -182,16 +198,20 @@ func (r *binaryRun) restorePrevious(ctx context.Context, p *state.BinaryIntent) 
 		}
 		// Check the forward installed inode before replacing it. During a
 		// resumed restore, Staged may already identify the restore inode.
-		if p.RestoreFrom == nil || !ownedBinaryFile(files.path, p.RestoreFrom) {
+		if p.RestoreFrom == nil || !r.ownedInstallFile(files.path, p.RestoreFrom) {
 			return fmt.Errorf("%w: %s", errForeignBinaryFile, files.path)
 		}
 	}
 	if sum == p.Previous.SHA256 {
-		if ok, err := files.matches(ctx, files.path, sum); err != nil || ok {
+		if ok, err := files.matches(ctx, files.path, sum); err != nil {
 			return err
+		} else if ok {
+			// The previous restore may have stopped after rename and
+			// before syncing its directory.
+			return r.syncInstallDir()
 		}
 	}
-	if !ownedBinaryFile(p.Previous.Path, p.Previous.Inode) {
+	if !r.ownedInstallFile(p.Previous.Path, p.Previous.Inode) {
 		return fmt.Errorf("%w: %s", errForeignBinaryFile, p.Previous.Path)
 	}
 	if err := r.ensureStaged(ctx, files, p, *p.Previous); err != nil {
