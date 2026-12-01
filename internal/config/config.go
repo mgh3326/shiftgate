@@ -196,7 +196,7 @@ type Follow struct {
 
 // ChecksStatus reports whether the follow configuration selects a status gate.
 func (f *Follow) ChecksStatus() bool {
-	return f != nil && (f.BeforeDeploy == nil || f.GitHub != "" || len(f.RequireStatus) != 0)
+	return f != nil && (f.BeforeDeploy == nil || f.GitHub != "" || f.RequireStatus != nil)
 }
 
 // BeforeDeploy configures a host command run before deploying a followed digest.

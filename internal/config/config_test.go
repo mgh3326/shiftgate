@@ -286,3 +286,25 @@ func TestFollowAllowsPreDeployPlatformApplicationArgs(t *testing.T) {
 		})
 	}
 }
+
+func TestFollowBeforeDeployConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name, timeout string
+		want          time.Duration
+	}{
+		{"default", "", 5 * time.Minute},
+		{"minimum", ", timeout: 10s", 10 * time.Second},
+		{"maximum", ", timeout: 30m", 30 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := config.Parse([]byte(base + "    follow: {before_deploy: {command: [/bin/true]" + tc.timeout + "}}\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			follow := cfg.Services[0].Follow
+			if follow.ChecksStatus() || follow.BeforeDeploy.Timeout.D() != tc.want {
+				t.Fatalf("hook-only follow: %+v, timeout %s", follow, follow.BeforeDeploy.Timeout.D())
+			}
+		})
+	}
+}

@@ -164,7 +164,7 @@ services:
         - /etc/web/migration.env
     registry_auth_file: /etc/shiftgate/registry.env  # optional; for `follow` on a private image
 
-    follow:                        # optional; require public GitHub commit statuses
+    follow:                        # optional; check public GitHub commit statuses
       github: example/web          # required public GitHub repository (owner/repo)
       require_status: [deploy-ok]  # non-empty list; every context must be successful
       recheck: 5m                  # default 5m; allowed 1m–1h
@@ -339,6 +339,24 @@ Missing labels, pending or failed statuses, and GitHub read errors produce
 and reuses it for that digest until `recheck` elapses. A new digest gets a
 fresh check, and active and held digests skip the check. Anonymous GitHub
 requests share a budget of 60 per hour per IP across all services.
+
+To run a host command before every new digest that `follow` will deploy, set
+`follow.before_deploy`. For example, brewdial starts its database backup unit:
+
+```yaml
+    follow:
+      before_deploy:
+        command: [/usr/bin/systemctl, start, brewdial-predeploy-backup.service]
+        timeout: 5m
+```
+
+The command's first argument must be an absolute executable path. The timeout
+defaults to 5m and accepts 10s–30m. The command runs under the service lock,
+only for `follow` and only once a new digest is eligible for deployment. If
+`require_status` is configured, its pull and status check happen before the
+command. With a hook-only configuration, the command runs before the image pull.
+Shiftgate discards command output. A nonzero exit, timeout or failure to start
+returns exit 1 for that tick and the next `follow` can retry the digest.
 
 The hold lives in `state.json` (`hold: {digest, reason, op_id, at}`). It
 is released when the tag resolves to any other digest, or when the held
