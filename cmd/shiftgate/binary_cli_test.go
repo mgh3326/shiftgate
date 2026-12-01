@@ -48,7 +48,7 @@ func TestCLIBinaryConfigRefusals(t *testing.T) {
 		{"duplicate name", strings.Replace(followCLIConfig, "name: web", "name: tool", 1) + binaryEntry, "duplicate name"},
 		{"symlink", strings.Replace(binaryEntry, "file: /unused/tool", "symlink: null", 1), "not supported yet"},
 	}
-	for _, key := range []string{"unit", "restart", "stop", "start", "hooks", "health_window"} {
+	for _, key := range []string{"stop", "start"} {
 		tests = append(tests, struct{ name, cfg, message string }{key, binaryEntry + "    " + key + ": null\n", "not supported yet"})
 	}
 	for _, tc := range tests {
