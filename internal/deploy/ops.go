@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mgh3326/shiftgate/internal/config"
@@ -314,6 +315,14 @@ func (g *Gate) Render(ctx context.Context, o RenderOptions) ([]byte, error) {
 	if o.DryRun {
 		return data, nil
 	}
+	var baseline *haproxy.RuntimeInfo
+	baselineNone := false
+	if !o.NoReload && len(g.blueGreenBackends()) != 0 {
+		baseline, baselineNone, err = g.runtimeBaseline(ctx)
+		if err != nil {
+			return nil, fail(CodeFailed, "render: cannot identify the running HAProxy worker on %s: %v; nothing was installed or reloaded", g.Cfg.HAProxy.Socket, err)
+		}
+	}
 	if err := haproxy.Install(ctx, g.Cfg, data); err != nil {
 		return nil, &Error{Code: CodeConfig, Err: err}
 	}
@@ -323,5 +332,204 @@ func (g *Gate) Render(ctx context.Context, o RenderOptions) ([]byte, error) {
 	if err := haproxy.Reload(ctx, g.Cfg); err != nil {
 		return nil, fail(CodeFailed, "%v", err)
 	}
+	wait := g.Cfg.HAProxy.ReloadWait.D()
+	condition, err := g.waitForReload(ctx, wait, baseline, baselineNone)
+	if err != nil {
+		var failedCondition string
+		if condition == "old worker" {
+			failedCondition = fmt.Sprintf("a new HAProxy worker (still answers from old pid %d)", baseline.PID)
+		} else if condition == "worker identity" {
+			failedCondition = fmt.Sprintf("a new HAProxy worker (show info: %v)", err)
+		} else {
+			failedCondition = fmt.Sprintf("backend %s: %v", condition, err)
+		}
+		path := g.Cfg.HAProxy.Config
+		return nil, fail(CodeFailed, "render: installed %s and reloaded HAProxy, but could not confirm %s after %s; colours and state are unchanged; the previous file is %s.previous", path, failedCondition, wait, path)
+	}
 	return data, nil
+}
+
+type runtimeInfoReader interface {
+	Info(context.Context) (haproxy.RuntimeInfo, error)
+}
+
+func (g *Gate) runtimeInfo(ctx context.Context) (haproxy.RuntimeInfo, error) {
+	r, ok := g.Router.(runtimeInfoReader)
+	if !ok {
+		return haproxy.RuntimeInfo{}, fmt.Errorf("HAProxy runtime does not report process identity")
+	}
+	return r.Info(ctx)
+}
+
+func (g *Gate) runtimeBaseline(ctx context.Context) (*haproxy.RuntimeInfo, bool, error) {
+	var otherErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		info, err := g.runtimeInfo(ctx)
+		if err == nil {
+			return &info, false, nil
+		}
+		if !errors.Is(err, syscall.ENOENT) && !errors.Is(err, syscall.ECONNREFUSED) && otherErr == nil {
+			otherErr = err
+		}
+		if attempt < 2 {
+			timer := time.NewTimer(200 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, false, ctx.Err()
+			}
+		}
+	}
+	if otherErr != nil {
+		return nil, false, otherErr
+	}
+	return nil, true, nil
+}
+
+func (g *Gate) blueGreenBackends() []string {
+	var backends []string
+	for _, svc := range g.Cfg.Services {
+		if !svc.Static() {
+			backends = append(backends, svc.Backend)
+		}
+	}
+	return backends
+}
+
+// waitForReload keeps Render's host lock held until each blue-green backend
+// appears in the runtime API with both colour names. Static upstreams are
+// configured outside shiftgate's blue-green lifecycle and need no wait.
+func (g *Gate) waitForReload(ctx context.Context, wait time.Duration, baseline *haproxy.RuntimeInfo, baselineNone bool) (string, error) {
+	backends := g.blueGreenBackends()
+	if len(backends) == 0 {
+		return "", nil
+	}
+
+	deadline := time.Now().Add(wait)
+	waitCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+
+	lastWorkerCondition := ""
+	var lastWorkerErr error
+	unresolved := map[string]error{}
+	lastWorkerPID := 0
+	for {
+		workerReady := false
+		info, infoErr := g.runtimeInfo(waitCtx)
+		if infoErr == nil {
+			if lastWorkerPID != 0 && info.PID != lastWorkerPID {
+				clear(unresolved)
+			}
+			lastWorkerPID = info.PID
+			if baselineNone || (baseline != nil && info.PID != baseline.PID) {
+				workerReady = true
+				lastWorkerCondition, lastWorkerErr = "", nil
+			} else if baseline != nil {
+				lastWorkerCondition = "old worker"
+				lastWorkerErr = fmt.Errorf("runtime still reports pid %d", info.PID)
+			} else {
+				lastWorkerCondition = "worker identity"
+				lastWorkerErr = fmt.Errorf("no pre-reload worker identity was recorded")
+			}
+		} else if lastWorkerCondition == "" {
+			lastWorkerCondition, lastWorkerErr = "worker identity", infoErr
+		}
+		if waitCtx.Err() != nil {
+			return g.reloadWaitFailure(backends, unresolved, lastWorkerCondition, lastWorkerErr, "", waitCtx.Err())
+		}
+		if !workerReady {
+			select {
+			case <-ticker.C:
+				continue
+			case <-waitCtx.Done():
+				return g.reloadWaitFailure(backends, unresolved, lastWorkerCondition, lastWorkerErr, "", waitCtx.Err())
+			}
+		}
+
+		inFlightBackend := ""
+		for _, backend := range backends {
+			if waitCtx.Err() != nil {
+				break
+			}
+			inFlightBackend = backend
+			if g.Router == nil {
+				if unresolved[backend] == nil {
+					unresolved[backend] = fmt.Errorf("HAProxy runtime API is not configured")
+				}
+				inFlightBackend = ""
+				continue
+			}
+			servers, err := g.Router.Servers(waitCtx, backend)
+			if waitCtx.Err() != nil {
+				break // a canceled probe is not evidence about this backend
+			}
+			if err == nil {
+				var missing []string
+				for _, color := range []config.Color{config.Blue, config.Green} {
+					if _, ok := servers[string(color)]; !ok {
+						missing = append(missing, string(color))
+					}
+				}
+				if len(missing) != 0 {
+					err = fmt.Errorf("runtime API did not return server(s) %s", strings.Join(missing, ", "))
+				}
+			}
+			if err != nil {
+				unresolved[backend] = err
+			} else {
+				delete(unresolved, backend)
+			}
+			inFlightBackend = ""
+		}
+		if waitCtx.Err() != nil {
+			return g.reloadWaitFailure(backends, unresolved, lastWorkerCondition, lastWorkerErr, inFlightBackend, waitCtx.Err())
+		}
+
+		infoAfter, err := g.runtimeInfo(waitCtx)
+		if err != nil {
+			lastWorkerCondition, lastWorkerErr = "worker identity", err
+		} else if infoAfter.PID != info.PID {
+			clear(unresolved)
+			lastWorkerPID = infoAfter.PID
+			if baseline != nil && infoAfter.PID == baseline.PID {
+				lastWorkerCondition = "old worker"
+				lastWorkerErr = fmt.Errorf("runtime returned to baseline pid %d during backend check", infoAfter.PID)
+			} else {
+				lastWorkerCondition = "worker identity"
+				lastWorkerErr = fmt.Errorf("worker pid changed during backend check")
+			}
+			workerReady = false
+		} else {
+			lastWorkerPID = infoAfter.PID
+		}
+		if waitCtx.Err() != nil {
+			return g.reloadWaitFailure(backends, unresolved, lastWorkerCondition, lastWorkerErr, "", waitCtx.Err())
+		}
+		if lastWorkerCondition == "" && len(unresolved) == 0 {
+			return "", nil
+		}
+		select {
+		case <-ticker.C:
+		case <-waitCtx.Done():
+			return g.reloadWaitFailure(backends, unresolved, lastWorkerCondition, lastWorkerErr, "", waitCtx.Err())
+		}
+	}
+}
+
+func (g *Gate) reloadWaitFailure(backends []string, unresolved map[string]error, workerCondition string, workerErr error, inFlightBackend string, waitErr error) (string, error) {
+	for _, backend := range backends {
+		if err := unresolved[backend]; err != nil {
+			return backend, err
+		}
+	}
+	if workerCondition != "" {
+		return workerCondition, workerErr
+	}
+	if inFlightBackend != "" {
+		return inFlightBackend, waitErr
+	}
+	return "worker identity", waitErr
 }

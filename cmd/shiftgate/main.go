@@ -44,7 +44,7 @@ commands:
   prune [<service>]                    remove old local images, keeping keep_digests per service
   version
 
-exit codes: 0 ok, 1 failed (old colour serving), 2 usage, 3 recovery required, 75 locked, 78 config refused
+exit codes: 0 ok, 1 실패 (작업 결과는 오류 메시지 참고), 2 usage, 3 recovery required, 75 locked, 78 config refused
 `
 
 func main() {

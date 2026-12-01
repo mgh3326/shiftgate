@@ -72,6 +72,11 @@ type Runtime struct {
 	Timeout time.Duration
 }
 
+// RuntimeInfo is the process identity reported by HAProxy's `show info`.
+type RuntimeInfo struct {
+	PID int
+}
+
 // Command sends one runtime-API command and returns the full answer.
 func (r Runtime) Command(ctx context.Context, line string) (string, error) {
 	if strings.ContainsAny(line, "\n\r;") {
@@ -100,6 +105,43 @@ func (r Runtime) Command(ctx context.Context, line string) (string, error) {
 		return string(out), fmt.Errorf("haproxy admin socket read: %w", err)
 	}
 	return string(out), nil
+}
+
+// Info reports the process identity serving the runtime socket, as reported
+// by `show info`.
+func (r Runtime) Info(ctx context.Context) (RuntimeInfo, error) {
+	out, err := r.Command(ctx, "show info")
+	if err != nil {
+		return RuntimeInfo{}, err
+	}
+	return parseRuntimeInfo(out)
+}
+
+func parseRuntimeInfo(out string) (RuntimeInfo, error) {
+	sc := bufio.NewScanner(strings.NewReader(out))
+	var info RuntimeInfo
+	for sc.Scan() {
+		key, value, ok := strings.Cut(strings.TrimSpace(sc.Text()), ":")
+		if !ok {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		switch strings.TrimSpace(key) {
+		case "Pid":
+			pid, err := strconv.Atoi(value)
+			if err != nil || pid <= 0 {
+				return RuntimeInfo{}, fmt.Errorf("invalid HAProxy Pid %q", value)
+			}
+			info.PID = pid
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return RuntimeInfo{}, fmt.Errorf("read HAProxy show info: %w", err)
+	}
+	if info.PID == 0 {
+		return RuntimeInfo{}, fmt.Errorf("HAProxy show info has no Pid field")
+	}
+	return info, nil
 }
 
 // SetState sends `set server <backend>/<server> state <state>`. HAProxy

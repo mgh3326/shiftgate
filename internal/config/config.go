@@ -117,6 +117,9 @@ type HAProxy struct {
 	Check []string `yaml:"check"`
 	// Reload makes HAProxy load the installed file.
 	Reload []string `yaml:"reload"`
+	// ReloadWait bounds how long render waits for every blue-green backend to
+	// appear in HAProxy's runtime API after a successful reload.
+	ReloadWait *Duration `yaml:"reload_wait"`
 	// AllowedBinds lists every address a frontend may bind. Render refuses
 	// any other address, and wildcard addresses unless AllowWildcardBind.
 	AllowedBinds      []string `yaml:"allowed_binds"`
@@ -284,6 +287,10 @@ func (f *File) defaults() {
 	if len(h.Reload) == 0 {
 		h.Reload = []string{"systemctl", "reload", "haproxy"}
 	}
+	if h.ReloadWait == nil {
+		wait := Duration(10 * time.Second)
+		h.ReloadWait = &wait
+	}
 	if h.Log == "" {
 		h.Log = "stdout format raw local0"
 	}
@@ -413,6 +420,9 @@ func (f *File) validate() error {
 		}
 	}
 	h := f.HAProxy
+	if h.ReloadWait == nil || h.ReloadWait.D() < time.Second || h.ReloadWait.D() > 2*time.Minute {
+		bad("haproxy.reload_wait는 1s~2m이어야 합니다")
+	}
 	for _, p := range []string{h.Config, h.Socket} {
 		if !strings.HasPrefix(p, "/") {
 			bad("haproxy paths must be absolute: %q", p)

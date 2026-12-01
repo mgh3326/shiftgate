@@ -31,6 +31,24 @@ func TestDefaults(t *testing.T) {
 	if f.HAProxy.Check[len(f.HAProxy.Check)-1] != "{config}" || f.StateDir != "/var/lib/shiftgate" || f.PullWarnShare != config.DefaultPullWarnShare {
 		t.Fatalf("haproxy defaults: %+v", f.HAProxy)
 	}
+	if f.HAProxy.ReloadWait == nil || f.HAProxy.ReloadWait.D().Seconds() != 10 {
+		t.Fatalf("haproxy.reload_wait default: %v", f.HAProxy.ReloadWait)
+	}
+}
+
+func TestReloadWaitBounds(t *testing.T) {
+	for value, want := range map[string]string{"1s": "1s", "2m": "2m0s"} {
+		cfg, err := config.Parse([]byte(strings.Replace(base, "allowed_binds:", "reload_wait: "+value+"\n  allowed_binds:", 1)))
+		if err != nil || cfg.HAProxy.ReloadWait.D().String() != want {
+			t.Fatalf("reload_wait %s: cfg=%+v err=%v", value, cfg, err)
+		}
+	}
+	for _, value := range []string{"0s", "3m"} {
+		_, err := config.Parse([]byte(strings.Replace(base, "allowed_binds:", "reload_wait: "+value+"\n  allowed_binds:", 1)))
+		if err == nil || !strings.Contains(err.Error(), "haproxy.reload_wait") {
+			t.Fatalf("reload_wait %s: want bounds error, got %v", value, err)
+		}
+	}
 }
 
 func TestRejects(t *testing.T) {

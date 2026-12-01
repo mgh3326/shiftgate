@@ -749,6 +749,174 @@ func TestRenderRefusesWildcardAndRequiresFlag(t *testing.T) {
 	}
 }
 
+func TestRenderWaitsUntilBackendAppears(t *testing.T) {
+	h := newHarness(t)
+	router := &renderWaitRouter{base: h.gate.Router, showAfter: 3, changeAtPoll: 1}
+	h.gate.Router = router
+	if _, err := h.gate.Render(context.Background(), deploy.RenderOptions{}); err != nil {
+		t.Fatalf("render after backend appeared: %v", err)
+	}
+	if got := router.callCount(); got != 3 {
+		t.Fatalf("runtime polls = %d, want 3", got)
+	}
+}
+
+func TestRenderWaitsForWorkerPIDChange(t *testing.T) {
+	h := newHarness(t)
+	router := &renderWaitRouter{base: h.gate.Router, showAfter: 1, reportReady: true, changeAtPoll: 3}
+	h.gate.Router = router
+	if _, err := h.gate.Render(context.Background(), deploy.RenderOptions{}); err != nil {
+		t.Fatalf("render after worker pid changed: %v", err)
+	}
+	if got := router.infoReads; got != 5 { // baseline, two old-worker polls, then a bracketed new-worker poll
+		t.Fatalf("show info calls = %d, want 5", got)
+	}
+	if got := router.callCount(); got != 1 {
+		t.Fatalf("runtime backend polls after the worker changed = %d, want 1", got)
+	}
+}
+
+func TestRenderTimesOutWhileOldWorkerAlreadyHasBackends(t *testing.T) {
+	h := newHarness(t)
+	wait := config.Duration(time.Second)
+	h.cfg.HAProxy.ReloadWait = &wait
+	router := &renderWaitRouter{base: h.gate.Router, showAfter: 1, reportReady: true}
+	h.gate.Router = router
+	_, err := h.gate.Render(context.Background(), deploy.RenderOptions{})
+	want := []string{
+		"render: installed " + h.cfg.HAProxy.Config + " and reloaded HAProxy",
+		"could not confirm a new HAProxy worker (still answers from old pid 4242) after 1s",
+		"colours and state are unchanged",
+		"the previous file is " + h.cfg.HAProxy.Config + ".previous",
+	}
+	if err == nil || deploy.ExitCode(err) != deploy.CodeFailed {
+		t.Fatalf("want old-worker timeout, got %v", err)
+	}
+	for _, part := range want {
+		if !strings.Contains(err.Error(), part) {
+			t.Fatalf("old-worker error %q lacks %q", err, part)
+		}
+	}
+	if got := router.callCount(); got != 0 {
+		t.Fatalf("backend polls against old worker = %d, want 0", got)
+	}
+}
+
+func TestRenderAcceptsNewWorkerWhenNoSocketListened(t *testing.T) {
+	h := newHarness(t)
+	wait := config.Duration(time.Second)
+	h.cfg.HAProxy.ReloadWait = &wait
+	router := &renderWaitRouter{base: h.gate.Router, showAfter: 1, reportReady: true, preReadFailures: 3, preReadError: errSocketMissing}
+	h.gate.Router = router
+	if _, err := h.gate.Render(context.Background(), deploy.RenderOptions{}); err != nil {
+		t.Fatalf("render when no worker listened before reload: %v", err)
+	}
+	if got := router.infoReads; got != 5 { // three baseline misses, then both post-reload identity reads
+		t.Fatalf("show info calls = %d, want 5", got)
+	}
+}
+
+func TestRenderRefusesInstallWhenWorkerIdentityCannotBeRead(t *testing.T) {
+	h := newHarness(t)
+	router := &renderWaitRouter{base: h.gate.Router, preReadFailures: 3, preReadError: fmt.Errorf("show info timed out")}
+	h.gate.Router = router
+	_, err := h.gate.Render(context.Background(), deploy.RenderOptions{})
+	want := "render: cannot identify the running HAProxy worker on " + h.cfg.HAProxy.Socket + ": show info timed out; nothing was installed or reloaded"
+	if err == nil || deploy.ExitCode(err) != deploy.CodeFailed || err.Error() != want {
+		t.Fatalf("want pre-install identity refusal %q, got %v", want, err)
+	}
+	if _, statErr := os.Stat(h.cfg.HAProxy.Config); !os.IsNotExist(statErr) {
+		t.Fatalf("config was installed despite unknown worker identity: %v", statErr)
+	}
+	if _, statErr := os.Stat(h.marker); !os.IsNotExist(statErr) {
+		t.Fatalf("HAProxy reload ran despite unknown worker identity: %v", statErr)
+	}
+}
+
+func TestRenderFailsWhenBackendNeverAppears(t *testing.T) {
+	h := newHarness(t)
+	wait := config.Duration(time.Second)
+	h.cfg.HAProxy.ReloadWait = &wait
+	router := &renderWaitRouter{base: h.gate.Router, changeAtPoll: 1}
+	h.gate.Router = router
+	_, err := h.gate.Render(context.Background(), deploy.RenderOptions{})
+	want := []string{
+		"render: installed " + h.cfg.HAProxy.Config + " and reloaded HAProxy",
+		"could not confirm backend bk_web: Can't find backend bk_web after 1s",
+		"colours and state are unchanged",
+		"the previous file is " + h.cfg.HAProxy.Config + ".previous",
+	}
+	if err == nil || deploy.ExitCode(err) != deploy.CodeFailed {
+		t.Fatalf("want bounded backend-not-served error, got %v", err)
+	}
+	for _, part := range want {
+		if !strings.Contains(err.Error(), part) {
+			t.Fatalf("render error %q lacks %q", err, part)
+		}
+	}
+	if _, statErr := os.Stat(h.cfg.HAProxy.Config); statErr != nil {
+		t.Fatalf("installed config was removed after the wait failed: %v", statErr)
+	}
+	if got := router.callCount(); got < 2 {
+		t.Fatalf("runtime polls = %d, want repeated polls", got)
+	}
+}
+
+func TestRenderSkipsRuntimeWaitWithoutReloadOrWithDryRun(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts deploy.RenderOptions
+	}{{name: "no-reload", opts: deploy.RenderOptions{NoReload: true}}, {name: "dry-run", opts: deploy.RenderOptions{DryRun: true}}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			router := &renderWaitRouter{base: h.gate.Router}
+			h.gate.Router = router
+			if _, err := h.gate.Render(context.Background(), tc.opts); err != nil {
+				t.Fatalf("render: %v", err)
+			}
+			if got := router.runtimeCallCount(); got != 0 {
+				t.Fatalf("runtime calls = %d, want 0", got)
+			}
+		})
+	}
+}
+
+func TestRenderSkipsRuntimeWaitWithoutBlueGreenServices(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Services = []*config.Service{{
+		Name: "legacy", Frontend: "ft_legacy", Backend: "bk_legacy",
+		Binds: []string{"127.0.0.1:8080"}, Upstream: "127.0.0.1:8081",
+	}}
+	router := &renderWaitRouter{base: h.gate.Router}
+	h.gate.Router = router
+	if _, err := h.gate.Render(context.Background(), deploy.RenderOptions{}); err != nil {
+		t.Fatalf("render static upstream only: %v", err)
+	}
+	if got := router.runtimeCallCount(); got != 0 {
+		t.Fatalf("runtime calls = %d, want 0", got)
+	}
+}
+
+func TestRenderTimeoutKeepsLastBackendActuallyProbed(t *testing.T) {
+	h := newHarness(t)
+	wait := config.Duration(time.Second)
+	h.cfg.HAProxy.ReloadWait = &wait
+	api := *h.cfg.Services[0]
+	api.Name, api.Frontend, api.Backend = "api", "ft_api", "bk_api"
+	api.Binds = []string{"127.0.0.1:9090"}
+	api.Ports = config.Ports{Blue: 19090, Green: 19091}
+	h.cfg.Services = append(h.cfg.Services, &api)
+	router := &expiringWaitRouter{calls: map[string]int{}}
+	h.gate.Router = router
+	_, err := h.gate.Render(context.Background(), deploy.RenderOptions{})
+	if err == nil || deploy.ExitCode(err) != deploy.CodeFailed || !strings.Contains(err.Error(), "backend bk_web") {
+		t.Fatalf("want the last actual backend failure, got %v", err)
+	}
+	if got := router.callCount("bk_api"); got != 1 {
+		t.Fatalf("calls for bk_api after the wait expired = %d, want 1 actual probe", got)
+	}
+}
+
 func TestRenderRefusedWhilePending(t *testing.T) {
 	h := newHarness(t)
 	h.mustDeploy(1)

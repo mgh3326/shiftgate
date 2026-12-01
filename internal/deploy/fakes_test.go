@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -22,6 +23,8 @@ import (
 )
 
 // fakeDocker is an in-memory docker.Engine.
+var errSocketMissing = fmt.Errorf("dial: %w", syscall.ENOENT)
+
 type fakeDocker struct {
 	mu         sync.Mutex
 	containers map[string]*fakeCtr
@@ -43,6 +46,153 @@ type fakeDocker struct {
 	restartKeepsHung bool
 	// onInspect, when set, runs (unlocked) before each Inspect answers.
 	onInspect func(name string)
+}
+
+// renderWaitRouter hides the backend until the configured Servers poll. A
+// zero showAfter keeps it unavailable for the whole render wait.
+type renderWaitRouter struct {
+	base            haproxy.Router
+	showAfter       int
+	reportReady     bool
+	changeAtPoll    int
+	preReadFailures int
+	preReadError    error
+	calls           int
+	infoReads       int
+	mu              sync.Mutex
+}
+
+func (r *renderWaitRouter) Info(ctx context.Context) (haproxy.RuntimeInfo, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.infoReads++
+	if r.infoReads <= r.preReadFailures {
+		if r.preReadError != nil {
+			return haproxy.RuntimeInfo{}, r.preReadError
+		}
+		return haproxy.RuntimeInfo{}, fmt.Errorf("show info unavailable")
+	}
+	if r.infoReads > 1 && r.changeAtPoll > 0 && r.infoReads >= r.changeAtPoll+1 {
+		return haproxy.RuntimeInfo{PID: 4243}, nil
+	}
+	return haproxy.RuntimeInfo{PID: 4242}, nil
+}
+
+func (r *renderWaitRouter) SetState(ctx context.Context, backend, server, state string) error {
+	return r.base.SetState(ctx, backend, server, state)
+}
+
+func (r *renderWaitRouter) Servers(ctx context.Context, backend string) (map[string]haproxy.ServerState, error) {
+	r.mu.Lock()
+	r.calls++
+	calls := r.calls
+	r.mu.Unlock()
+	if r.showAfter == 0 || calls < r.showAfter {
+		return nil, fmt.Errorf("Can't find backend %s", backend)
+	}
+	if r.reportReady {
+		return map[string]haproxy.ServerState{"blue": {}, "green": {}}, nil
+	}
+	return r.base.Servers(ctx, backend)
+}
+
+func (r *renderWaitRouter) Sessions(ctx context.Context, backend, server string) (int, error) {
+	return r.base.Sessions(ctx, backend, server)
+}
+
+func (r *renderWaitRouter) callCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls
+}
+
+func (r *renderWaitRouter) runtimeCallCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls + r.infoReads
+}
+
+type expiringWaitRouter struct {
+	mu        sync.Mutex
+	infoReads int
+	calls     map[string]int
+}
+
+func (r *expiringWaitRouter) Info(context.Context) (haproxy.RuntimeInfo, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.infoReads++
+	if r.infoReads == 1 {
+		return haproxy.RuntimeInfo{PID: 4242}, nil
+	}
+	return haproxy.RuntimeInfo{PID: 4243}, nil
+}
+
+func (r *expiringWaitRouter) Servers(ctx context.Context, backend string) (map[string]haproxy.ServerState, error) {
+	r.mu.Lock()
+	r.calls[backend]++
+	calls := r.calls[backend]
+	r.mu.Unlock()
+	switch backend {
+	case "bk_web":
+		if calls == 1 {
+			return nil, fmt.Errorf("Can't find backend %s", backend)
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	case "bk_api":
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return map[string]haproxy.ServerState{"blue": {}, "green": {}}, nil
+	default:
+		return nil, fmt.Errorf("unexpected backend %s", backend)
+	}
+}
+
+func (r *expiringWaitRouter) SetState(context.Context, string, string, string) error { return nil }
+func (r *expiringWaitRouter) Sessions(context.Context, string, string) (int, error) {
+	return 0, nil
+}
+
+func (r *expiringWaitRouter) callCount(backend string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls[backend]
+}
+
+type orderedFailureRouter struct {
+	mu        sync.Mutex
+	infoReads int
+	calls     map[string]int
+}
+
+func (r *orderedFailureRouter) Info(context.Context) (haproxy.RuntimeInfo, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.infoReads++
+	if r.infoReads == 1 {
+		return haproxy.RuntimeInfo{PID: 4242}, nil
+	}
+	return haproxy.RuntimeInfo{PID: 4243}, nil
+}
+
+func (r *orderedFailureRouter) Servers(_ context.Context, backend string) (map[string]haproxy.ServerState, error) {
+	r.mu.Lock()
+	r.calls[backend]++
+	r.mu.Unlock()
+	return nil, fmt.Errorf("Can't find backend %s", backend)
+}
+
+func (r *orderedFailureRouter) SetState(context.Context, string, string, string) error { return nil }
+func (r *orderedFailureRouter) Sessions(context.Context, string, string) (int, error) {
+	return 0, nil
+}
+
+func (r *orderedFailureRouter) callCount(backend string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls[backend]
 }
 
 type fakeCtr struct {
