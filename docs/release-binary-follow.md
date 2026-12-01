@@ -148,10 +148,13 @@ at each phase. Every crash therefore leaves a phase for `recover`.
 
 **Locks.** Step 0 takes the binary's lock. From step 6 on, the run also holds
 the host lock of the config's `state_dir` exclusively (M7). So two binaries of
-one owner never deploy at once. On a host where the binary is shiftgate itself,
-no container deploy, render or prune runs meanwhile (S2). Containers and
-binaries under different `state_dir`s (root's and opc's on oci) do not share a
-lock: nothing in the mergewake daemon or the hub depends on a container flip.
+one owner never deploy at once. On a host where the binary is shiftgate itself (root's config), no container
+deploy, render or prune under root's `state_dir` runs meanwhile (S2). Other
+owners' runs need no shared lock with it: opc's follows of mergewake or the hub
+execute `/usr/local/bin/shiftgate`, but the switch is a rename, so a running
+process keeps the old inode, and those runs touch no HAProxy and no container.
+Containers and binaries under different `state_dir`s do not share a lock:
+nothing in the mergewake daemon or the hub depends on a container flip.
 
 **Replay.** Every action from step 7 on is idempotent and checked before it is
 taken. The previous binary is kept by **copy** (`<path>.prev-<tag>`, or the old
@@ -177,12 +180,12 @@ leaves a phase that `recover` can repeat safely.
 | 5 | `preflight` hooks (H2) | the same | file removed | 1 | **yes** `preflight_failed` | failure | OnFailure |
 | 6 | host lock; early `gate` (H3, H4), to avoid staging while busy | the same | file kept for the next tick | 0 (`waiting gate`) on 3; 1 on other | no | no | only on rc other than 0/3 |
 | 7 | intent `phase: staging`; copy the previous binary to its kept name (M5, H11); stage the candidate without switching anything (file: `<path>.new` in the same directory, chmod, SELinux context of the final path (H6); symlink: `<dir>/<name>`, context); re-hash the staged file (M2) | kept copy; staged file | staged file removed; intent cleared | 1 | **yes** `stage_failed` | failure | OnFailure |
-| 8 | intent `phase: starting`; authoritative `gate` (rc 3 or other → remove the staged file, clear the intent, exit as in 6: nothing was switched); `stop` (when set); `before_start` hooks (H5); switch (rename `<path>.new` over `<path>` (M6), or switch the symlink); verify the final path's context (H6); `start` — or `restart` | **service restarted on the new binary** | on success: step 9. On failure after the switch: step 10. On failure before it (nothing switched): `start` the unchanged service if it was stopped, then run step 10's `ready` and window on it without any switch. Both pass: remove the staged file, clear the intent, exit 1, hold `start_failed`. They fail: 10b (exit 3, intent kept). The start fails: 10c (`rollback_start`, exit 3) | from 10 | from 10 | from 10 | from 10 |
+| 8 | intent `phase: starting`; authoritative `gate` (rc 3 or other → remove the staged file, clear the intent, exit as in 6: nothing was switched); `stop` (when set); `before_start` hooks (H5); switch (rename `<path>.new` over `<path>` (M6), or switch the symlink); verify the final path's context (H6); `start` — or `restart` | **service restarted on the new binary** | on success: step 9, or straight to step 11 when the binary has no `unit` (shiftgate itself: nothing to restart; the `version` check of step 4 is re-run on the final path instead, and a failure there restores the previous file as in step 10 and exits 1). On failure after the switch: step 10. On failure before it (nothing switched): `start` the unchanged service if it was stopped, then run step 10's `ready` and window on it without any switch. Both pass: remove the staged file, clear the intent, exit 1, hold `start_failed`. They fail: 10b (exit 3, intent kept). The start fails: 10c (`rollback_start`, exit 3) | from 10 | from 10 | from 10 | from 10 |
 | 9 | intent `phase: verifying`; wait (bounded, 10 s) for a non-zero MainPID and pin it; `ready` once (M8, H8, H9); the MainPID must still be the pinned one (`exec` keeps the PID, so a different PID means the unit restarted, which is a failure); `after_ready` (H10); the window: the unit stays `active` with the pinned MainPID (core) and `health {pid}` passes every interval (M9, H8) | the same | on success: step 11. On failure: step 10 | from 10 | from 10 | from 10 | from 10 |
 | 10 | intent `phase: rolling_back`, `rollback_step` updated before each action: restore the previous binary from its kept copy (or switch the symlink back), `stop`+`start` or `restart`, then `ready` and the window on it (M10, H11) | previous restored | — | 1 | **yes** `health_failed` or `start_failed` | failure, `failed_step` = the step of 8/9 that failed | OnFailure (one) |
 | 10b | in 10, the previous fails `ready` or the window (M11) | both tried | nothing more; no loop; intent kept | 3 | yes | failure, `failed_step: rollback_health` | OnFailure (one) |
 | 10c | in 10, restoring the previous, or its stop/start/restart, fails | partial | nothing more; intent kept with the failed `rollback_step` | 3 | yes | failure, `failed_step: rollback_<restore\|stop\|start\|restart>` | OnFailure (one) |
-| 11 | success. (a) one atomic state write: `installed_tag`, its asset and sum, intent `phase: finalizing` holding the complete record payload (with `deployed_at` and `source`). (b) `record` hook with that saved payload (failure logged, never changes the result, PR #14). (c) clear the intent. (d) prune kept files beyond `keep` (errors logged only) | done | — | 0 (`deployed`) | no | success (M12, H12) | none (M13) |
+| 11 | success. (a) one atomic state write: `installed_tag`, its asset and sum, intent `phase: finalizing` holding the complete record payload (with `deployed_at` and `source`). (b) `record` hook with that saved payload. If the hook fails, the payload is kept as `state_dir/<bin>/records/<op_id>.json` (the result stays success, PR #14), and every later run of this binary first retries its kept payloads, deleting each one its hook accepts. (c) clear the intent. (d) prune kept files beyond `keep` (errors logged only) | done | — | 0 (`deployed`) | no | success (M12, H12) | none (M13) |
 | R | `recover <bin>` with an intent: `staging` → remove the staged file, clear, hold `interrupted`, exit 1; `starting` before the switch → the same as a failure before the switch in step 8 (start if stopped, then step 10's `ready` and window with no switch; then as `staging`, or 10b/10c); `starting` after the switch, or `verifying` → step 10; `rolling_back` → repeat step 10 from `rollback_step` (each action checked first, see Replay); `finalizing` → run 11b-d with the **saved** payload, exit 0 | — | — | as the step it runs | as that step | yes | as that step |
 
 A replayed record is byte-identical to the first one. A record hook must
@@ -225,7 +228,7 @@ command, run by shiftgate at the named step; shiftgate judges only its rc.
 | H9 | placement ADMITTED with the expected hosts back within 3 min | 9 | hook (`ready`, the same command) | hub |
 | H10 | ERROR line count recorded 20 s after the H9 gate | 9 | hook (`after_ready`: panewire's `postdeploy-errors.sh {tag}`, run right after `ready`, before the window and the record; it waits 20 s and stores the count where panewire reads it); its rc is only logged | hub |
 | S1 | a new shiftgate binary renders byte-identical HAProxy config and reads the same state as the running one, with no op pending | 5 | hook (`preflight`: `examples/self/preflight.sh {candidate}`, the check run by hand on 2026-12-01 for v0.3.0 and v0.4.0) | shiftgate |
-| S2 | the running process is never the one being replaced mid-flip | 0 | core: the self-follow takes the host lock, so no deploy, render or prune of any service runs meanwhile | shiftgate |
+| S2 | no flip, render or prune is mid-way while shiftgate replaces itself | 6-11 | core: the self-follow holds root's `state_dir` host lock, which every container deploy, render and prune takes; other owners' runs keep the old inode (rename) and touch no HAProxy or container | shiftgate |
 | S3 | on the pi, the trading host, self-follow is enabled only with auto_trader-design's agreement, and that lane can hold it | — | process (hk 7701) | shiftgate |
 
 ## 7. Implementation split (hk 7697)
