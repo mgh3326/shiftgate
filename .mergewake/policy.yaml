@@ -5,6 +5,15 @@ required_checks:
 blocking:
   - paths: ['.mergewake/**']
     reason: Policy changes can authorize irreversible automation before a revert.
+  - paths: ['internal/**', 'cmd/**']
+    reason: >-
+      The deploy path. shiftgate flips live traffic, holds and rolls back
+      digests, and (with follow) deploys on hosts with no person present; a
+      bug here leaves a host serving the wrong colour or nothing.
+  - paths: ['.github/workflows/release.yml', '.github/workflows/deploy.yml']
+    reason: >-
+      These decide which commit is released and marked deploy-ok, which is
+      what hosts will install once shiftgate follows its own releases.
 review_gate:
   land: graded
 fast_lane:
