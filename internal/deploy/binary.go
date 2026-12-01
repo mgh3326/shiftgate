@@ -46,6 +46,7 @@ type binaryRun struct {
 	bin  *config.Binary
 	cur  *state.BinaryState
 	lock *state.Lock
+	host *state.Lock
 	path string
 	root installDirectory
 }
@@ -179,7 +180,7 @@ func (g *Gate) runBinary(ctx context.Context, name, op, tag string) (*BinaryResu
 	if p := r.cur.Pending; p != nil {
 		return nil, r.recoveryError("unfinished %s (op %s, phase %s)", p.Op, p.OpID, p.Phase)
 	}
-	r.retryRecords(ctx, name, "", lock.File())
+	r.retryRecords(ctx, name, "", r)
 	if hold := r.cur.ManualHold; op == "follow" && hold != nil {
 		return r.result(FollowHeld, "", "manual: "+hold.Reason), nil
 	}
@@ -247,17 +248,18 @@ func (g *Gate) runBinary(ctx context.Context, name, op, tag string) (*BinaryResu
 			return nil, r.finishFailure(ctx, p, "bad_version", "4", "version", err)
 		}
 	}
-	for _, argv := range r.bin.Hooks.Preflight {
-		if rc := r.hook(ctx, p, "forward", "preflight", argv, 0); rc != 0 {
-			return nil, r.finishFailure(ctx, p, "preflight_failed", "5", "preflight", fmt.Errorf("preflight rc %d", rc))
-		}
-	}
 	host, err := r.Store.LockHost(true, r.hostWait())
 	if err != nil {
 		r.removeDownload(p)
 		return nil, lockErr(err)
 	}
 	defer host.Unlock()
+	r.host = host
+	for _, argv := range r.bin.Hooks.Preflight {
+		if rc := r.hook(ctx, p, "forward", "preflight", argv, 0); rc != 0 {
+			return nil, r.finishFailure(ctx, p, "preflight_failed", "5", "preflight", fmt.Errorf("preflight rc %d", rc))
+		}
+	}
 	if refusal := r.runGate(ctx, p); refusal != nil {
 		return r.gateResult(p, refusal)
 	}
@@ -581,7 +583,7 @@ func (r *binaryRun) finish(ctx context.Context, p *state.BinaryIntent) error {
 	}
 	r.removeDownload(p)
 	if !p.RecordHandled {
-		if err := r.deliverOrKeepRecord(context.WithoutCancel(ctx), r.bin.Name, p.OpID, p.Record, r.lock.File()); err != nil {
+		if err := r.deliverOrKeepRecord(context.WithoutCancel(ctx), r.bin.Name, p.OpID, p.Record, r); err != nil {
 			return r.recoveryError("persist failed record delivery: %v", err)
 		}
 	}

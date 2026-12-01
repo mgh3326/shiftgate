@@ -1,9 +1,12 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +16,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/shiftgate/internal/config"
+	"github.com/mgh3326/shiftgate/internal/deploy"
 	"github.com/mgh3326/shiftgate/internal/state"
 )
 
@@ -172,12 +176,12 @@ echo private-hook-stderr >&2
 	}
 }
 
-func binaryCLIWithPendingRestart(t *testing.T, restart string, extraConfig string) (cli, state.Store) {
+func binaryCLIWithPendingRestart(t *testing.T, restart string) (cli, state.Store) {
 	t.Helper()
 	c := binaryCLI(t, binaryEntry+`
     unit: {name: tool.service, scope: user}
     restart: [/unused/restart, /unused, "{op_id}"]
-`+extraConfig)
+`)
 	dir := filepath.Dir(c.config)
 	t.Setenv("PATH", dir+":/usr/bin:/bin")
 	for name, script := range map[string]string{
@@ -220,7 +224,7 @@ set -eu
 [ "$2" = 0123456789abcdef ]
 if mkdir "$1/first-restart" 2>/dev/null; then
     inherited=no
-    if ( : <&3 ) 2>/dev/null; then inherited=yes; fi
+    if ( : <&3 && : <&4 ) 2>/dev/null; then inherited=yes; fi
     printf '%s %s\n' "$$" "$inherited" > "$1/orphan-ready.tmp"
     mv "$1/orphan-ready.tmp" "$1/orphan-ready"
     i=0
@@ -230,7 +234,7 @@ if mkdir "$1/first-restart" 2>/dev/null; then
     done
     : > "$1/orphan-done"
 fi
-`, "")
+`)
 	dir := filepath.Dir(c.config)
 	marker := filepath.Join(dir, "orphan-ready")
 	release := filepath.Join(dir, "orphan-release")
@@ -277,8 +281,8 @@ fi
 		t.Fatalf("parent was not SIGKILLed: %v", err)
 	}
 
-	if inherited != "no" {
-		t.Errorf("restart child could see the lock descriptor: %q", inherited)
+	if inherited != "yes" {
+		t.Errorf("restart child did not inherit both lock descriptors: %q", inherited)
 	}
 	if err := probeBinaryLock(store); !errors.Is(err, syscall.EWOULDBLOCK) {
 		t.Errorf("independent flock while orphan is alive = %v, want EWOULDBLOCK", err)
@@ -291,6 +295,7 @@ fi
 			t.Errorf("%s while orphan is alive = %d, %q, want exit 75", op, code, out)
 		}
 	}
+	assertOtherBinaryDeploymentLocked(t, store, dir)
 	if err := os.WriteFile(release, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -319,98 +324,89 @@ fi
 	}
 }
 
-func TestCLIBinaryOrphanRestartKeepsItsDeadline(t *testing.T) {
-	c, store := binaryCLIWithPendingRestart(t, `#!/bin/sh
-set -eu
-if mkdir "$1/first-restart" 2>/dev/null; then
-    trap '' TERM
-    printf '%s\n' "$$" > "$1/stuck-pid.tmp"
-    mv "$1/stuck-pid.tmp" "$1/stuck-pid"
-    exec /bin/sleep 30
-fi
-`, "    timeout: 3s\n")
-	parent := exec.Command(binary, "--config", c.config, "recover", "tool")
-	if err := parent.Start(); err != nil {
+func assertOtherBinaryDeploymentLocked(t *testing.T, store state.Store, dir string) {
+	t.Helper()
+	path := filepath.Join(dir, "other")
+	old := "#!/bin/sh\necho v1.0.0\n"
+	next := "#!/bin/sh\necho v1.1.0\n"
+	if err := os.WriteFile(path, []byte(old), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	waited := false
-	t.Cleanup(func() {
-		if !waited {
-			_ = parent.Process.Kill()
-			_ = parent.Wait()
-		}
-	})
-	marker := filepath.Join(filepath.Dir(c.config), "stuck-pid")
-	var pid int
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		data, err := os.ReadFile(marker)
-		if err == nil {
-			if _, err := fmt.Sscanf(string(data), "%d", &pid); err != nil || pid <= 0 {
-				t.Fatalf("invalid restart PID: %q (%v)", data, err)
-			}
-			break
-		}
-		if !errors.Is(err, os.ErrNotExist) || time.Now().After(deadline) {
-			t.Fatalf("wait for blocked restart: %v", err)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
-	if err := parent.Process.Kill(); err != nil {
-		t.Fatal(err)
-	}
-	err := parent.Wait()
-	waited = true
-	if exit, ok := err.(*exec.ExitError); !ok || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
-		t.Fatalf("parent was not SIGKILLed: %v", err)
-	}
-	if code, out := c.run("recover", "tool"); code != 75 {
-		t.Fatalf("recover before orphan deadline = %d, %q", code, out)
-	}
-	deadline = time.Now().Add(7 * time.Second)
-	for {
-		err := probeBinaryLock(store)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) || time.Now().After(deadline) {
-			t.Fatalf("orphan deadline did not release the lock: %v", err)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
-		t.Fatalf("restart PID survived the orphan deadline: %v", err)
-	}
-	if code, out := c.run("recover", "tool"); code != 1 || !strings.Contains(out, "health_failed") {
-		t.Fatalf("recover after orphan deadline = %d, %q, want rollback completion", code, out)
-	}
-}
-
-func TestCLIBinaryRestartReleasesLockWithBackgroundChild(t *testing.T) {
-	c, store := binaryCLIWithPendingRestart(t, `#!/bin/sh
-set -eu
-[ "$2" = 0123456789abcdef ]
-/bin/sleep 30 </dev/null >/dev/null 2>&1 &
-printf '%s\n' "$!" > "$1/background-pid"
-`, "")
-	if code, out := c.run("recover", "tool"); code != 1 || !strings.Contains(out, "health_failed") {
-		t.Fatalf("recover with background child = %d, %q", code, out)
-	}
-	data, err := os.ReadFile(filepath.Join(filepath.Dir(c.config), "background-pid"))
+	entry := strings.NewReplacer("name: tool", "name: other", "/unused/tool", path).Replace(binaryEntry)
+	cfg, err := config.Parse([]byte(fmt.Sprintf("state_dir: %q\n%s", store.Dir, entry)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var pid int
-	if _, err := fmt.Sscanf(string(data), "%d", &pid); err != nil || pid <= 0 {
-		t.Fatalf("invalid background PID: %q (%v)", data, err)
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/example/tool/releases/download/v1.1.0/SHA256SUMS":
+			fmt.Fprintf(w, "%x  tool_v1.1.0\n", sha256.Sum256([]byte(next)))
+		case "/example/tool/releases/download/v1.1.0/tool_v1.1.0":
+			fmt.Fprint(w, next)
+		case "/repos/example/tool/commits/v1.1.0/status":
+			fmt.Fprint(w, `{"sha":"2345678901234567890123456789012345678901","statuses":[{"context":"deploy-ok","state":"success"}]}`)
+		default:
+			t.Errorf("unexpected fake GitHub request: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(github.Close)
+	gate := &deploy.Gate{Cfg: cfg, Store: store, GitHubWebBaseURL: github.URL, GitHubBaseURL: github.URL, HostLockWait: time.Millisecond}
+	if _, err := gate.DeployBinary(t.Context(), "other", "v1.1.0"); deploy.ExitCode(err) != 75 {
+		t.Errorf("deploy of other binary while orphan is alive = %v, want exit 75", err)
 	}
-	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
-	if err := syscall.Kill(pid, 0); err != nil {
-		t.Fatalf("background child is not alive: %v", err)
+	if installed, err := os.ReadFile(path); err != nil || string(installed) != old {
+		t.Errorf("other binary changed despite held host lock: %q (%v)", installed, err)
 	}
-	if err := probeBinaryLock(store); err != nil {
-		t.Fatalf("independent flock after foreground exit = %v, despite a live background child", err)
+}
+
+func TestCLIBinarySelfRollbackRunsRecordDirectly(t *testing.T) {
+	c := binaryCLI(t, `
+record:
+  command: [/unused/record, /unused/sent]
+  target: sandbox
+`+binaryEntry)
+	dir := filepath.Dir(c.config)
+	path := filepath.Join(dir, "tool")
+	exe, err := os.ReadFile(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := []byte("#!/bin/sh\n[ \"$1\" = --version ] || exit 44\necho v1.0.0\n")
+	sum := fmt.Sprintf("%x", sha256.Sum256(old))
+	previous := path + ".prev-v1.0.0-" + sum[:8]
+	for name, data := range map[string][]byte{
+		path: exe, previous: old, filepath.Join(dir, "record"): []byte("#!/bin/sh\ncat > \"$1\"\n"),
+	} {
+		if err := os.WriteFile(name, data, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	info, err := os.Stat(previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inode := info.Sys().(*syscall.Stat_t)
+	store := state.Store{Dir: filepath.Join(dir, "state")}
+	if err := store.SaveBinary("tool", &state.BinaryState{
+		InstalledTag: "v1.1.0", InstalledSHA256: fmt.Sprintf("%x", sha256.Sum256(exe)),
+		Kept: []state.BinaryRelease{{Tag: "v1.0.0", SHA256: sum, Path: previous,
+			Inode: &state.BinaryInode{Dev: uint64(inode.Dev), Ino: uint64(inode.Ino)}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), path, "--config", c.config, "rollback", "tool")
+	if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "deployed") {
+		t.Fatalf("self rollback = %v, %q", err, out)
+	}
+	if installed, err := os.ReadFile(path); err != nil || string(installed) != string(old) {
+		t.Fatalf("restored executable = %q, %v", installed, err)
+	}
+	payload, err := os.ReadFile(filepath.Join(dir, "sent"))
+	var record map[string]any
+	if err != nil || json.Unmarshal(payload, &record) != nil || len(record) != 15 ||
+		record["result"] != "success" || record["release"] != "v1.0.0" {
+		t.Fatalf("self rollback did not deliver its record: %q (%v)", payload, err)
 	}
 }
 

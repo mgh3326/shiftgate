@@ -29,7 +29,7 @@ func (g *Gate) setManualHold(ctx context.Context, name string, hold *state.Manua
 		if r.cur.Pending != nil {
 			pendingOp = r.cur.Pending.OpID
 		}
-		r.retryRecords(ctx, name, pendingOp, lock.File())
+		r.retryRecords(ctx, name, pendingOp, r)
 		if r.cur.ManualHold == nil && hold == nil {
 			return nil
 		}

@@ -459,20 +459,6 @@ func TestBinaryRecordRetry(t *testing.T) {
 	}
 }
 
-func TestBinaryVersionChecksDoNotUseSupervisor(t *testing.T) {
-	f := newReleaseFixture(t)
-	f.old()
-	f.gate.Cfg.Record = nil
-	f.gate.binarySupervisorArgv = []string{filepath.Join(t.TempDir(), "missing-supervisor")}
-	f.follow(0, FollowDeployed, "")
-	f.assertInstalled(f.latest)
-	result, err := f.gate.RollbackBinary(t.Context(), "tool")
-	if err != nil || result == nil || result.Action != FollowDeployed {
-		t.Fatalf("unitless rollback = %+v, %v", result, err)
-	}
-	f.assertInstalled("v1.0.0")
-}
-
 func TestBinaryRecordWaitDelayKillsBackgroundReader(t *testing.T) {
 	f := newReleaseFixture(t)
 	f.write(f.run, `#!/bin/sh
@@ -488,7 +474,7 @@ printf '%s\n' "$!" > "$1"
 	defer lock.Unlock()
 	timeout := config.Duration(14 * time.Second)
 	f.gate.Cfg.Record.Timeout = &timeout
-	err = f.gate.runRecordHook(t.Context(), f.gate.Cfg.Record, bytes.Repeat([]byte("x"), 8<<20), lock.File())
+	err = runRecordCommand(t.Context(), f.gate.Cfg.Record, bytes.Repeat([]byte("x"), 8<<20), lock.File())
 	var pid int
 	if _, readErr := fmt.Sscanf(f.read(f.ready), "%d", &pid); readErr != nil || pid <= 0 {
 		t.Fatalf("invalid recorder helper PID: %q (%v)", f.read(f.ready), readErr)
@@ -511,26 +497,68 @@ func assertBinaryRecordHelperGone(t *testing.T, pid int) {
 	}
 }
 
-func TestBinaryRecordCleansBackgroundChildAfterSuccess(t *testing.T) {
+func TestBinaryRecordPreservesBackgroundSenderAfterSuccess(t *testing.T) {
 	f := newReleaseFixture(t)
 	f.write(f.run, `#!/bin/sh
 set -eu
-/bin/sleep 30 </dev/null >/dev/null 2>&1 &
+cat > "$2.pending"
+(
+    i=0
+    while [ ! -f "$1.send" ] && [ "$i" -lt 200 ]; do
+        /bin/sleep 0.05
+        i=$((i+1))
+    done
+    [ ! -f "$1.send" ] || mv "$2.pending" "$2"
+) </dev/null >/dev/null 2>&1 &
 printf '%s\n' "$!" > "$1"
-cat > "$2"
 `, 0o700)
 	f.follow(0, FollowDeployed, "")
 	var pid int
 	if _, err := fmt.Sscanf(f.read(f.ready), "%d", &pid); err != nil || pid <= 0 {
 		t.Fatalf("invalid record child PID: %q (%v)", f.read(f.ready), err)
 	}
-	assertBinaryRecordHelperGone(t, pid)
-	f.assertRecord(f.read(f.records), "success", f.latest, nil)
-	lock, err := f.gate.Store.LockService("tool")
-	if err != nil {
-		t.Fatalf("lock after record hook exits: %v", err)
+	sent := false
+	t.Cleanup(func() {
+		if !sent {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
+	if err := syscall.Kill(pid, 0); err != nil {
+		t.Fatalf("successful record killed the background sender: %v", err)
 	}
-	defer lock.Unlock()
+	if lock, err := f.gate.Store.LockService("tool"); !errors.Is(err, state.ErrLocked) {
+		if lock != nil {
+			_ = lock.Unlock()
+		}
+		t.Errorf("service lock with live background sender = %v, want held", err)
+	}
+	if lock, err := f.gate.Store.LockHost(true, time.Millisecond); !errors.Is(err, state.ErrLocked) {
+		if lock != nil {
+			_ = lock.Unlock()
+		}
+		t.Errorf("host lock with live background sender = %v, want held", err)
+	}
+
+	f.write(f.ready+".send", "", 0o600)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		lock, err := f.gate.Store.LockService("tool")
+		if err == nil {
+			defer lock.Unlock()
+			sent = true
+			break
+		}
+		if !errors.Is(err, state.ErrLocked) || time.Now().After(deadline) {
+			t.Fatalf("service lock did not clear after sending the record: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	host, err := f.gate.Store.LockHost(true, time.Millisecond)
+	if err != nil {
+		t.Fatalf("host lock after sending the record: %v", err)
+	}
+	defer host.Unlock()
+	f.assertRecord(f.read(f.records), "success", f.latest, nil)
 }
 
 func TestBinaryManualHold(t *testing.T) {

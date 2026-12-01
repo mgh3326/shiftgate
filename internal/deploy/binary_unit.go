@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mgh3326/shiftgate/internal/state"
@@ -24,12 +26,14 @@ func (r *binaryRun) hook(ctx context.Context, p *state.BinaryIntent, phase, name
 		unit = r.bin.Unit.Name
 	}
 	argv := r.binaryArgv(template, p.Candidate, p.OpID, phase, previousTag, "{unit}", unit, "{pid}", strconv.Itoa(pid))
-	cmd, err := r.supervisedBinaryCommand(ctx, argv, r.lock.File(), binaryCommandNormal, 0)
-	if err == nil {
-		err = runSupervisedBinaryCommand(ctx, cmd)
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.ExtraFiles = []*os.File{r.lock.File(), r.host.File()}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 	rc := 0
-	if err != nil {
+	if err := cmd.Run(); err != nil {
 		rc = -1
 		var exit *exec.ExitError
 		if ctx.Err() == nil && errors.As(err, &exit) {

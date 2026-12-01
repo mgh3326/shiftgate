@@ -84,7 +84,7 @@ func (g *Gate) sendRecord(ctx context.Context, svc *config.Service, swap state.S
 	if err != nil {
 		return err
 	}
-	if err := g.deliverOrKeepRecordAfterError(ctx, svc.Name, swap.OpID, payload, commandErr); err != nil {
+	if err := g.deliverOrKeepRecordAfterError(ctx, svc.Name, swap.OpID, payload, commandErr, nil); err != nil {
 		return err
 	}
 	if headErr != nil || previousErr != nil {
@@ -93,14 +93,32 @@ func (g *Gate) sendRecord(ctx context.Context, svc *config.Service, swap state.S
 	return nil
 }
 
-func runRecordCommand(ctx context.Context, hook *config.Record, payload []byte) error {
-	_, err := runHostCommand(ctx, hook.Command, hook.Timeout.D(), bytes.NewReader(payload))
+func runRecordCommand(ctx context.Context, hook *config.Record, payload []byte, inherited ...*os.File) error {
+	_, err := runHostCommand(ctx, hook.Command, hook.Timeout.D(), bytes.NewReader(payload), inherited...)
 	return err
+}
+
+func runRecordHook(ctx context.Context, hook *config.Record, payload []byte, run *binaryRun) error {
+	if run == nil {
+		return runRecordCommand(ctx, hook, payload)
+	}
+	host := run.host
+	if host == nil {
+		// A retry or pre-staging failure can deliver a record before the
+		// install takes the host lock. Hold it for the hook in that case.
+		var err error
+		host, err = run.Store.LockHost(true, run.hostWait())
+		if err != nil {
+			return lockErr(err)
+		}
+		defer host.Unlock()
+	}
+	return runRecordCommand(ctx, hook, payload, run.lock.File(), host.File())
 }
 
 // runHostCommand uses a process group so cancellation reaches descendants,
 // with stdout and stderr discarded by os/exec.
-func runHostCommand(ctx context.Context, argv []string, timeout time.Duration, stdin io.Reader) (int, error) {
+func runHostCommand(ctx context.Context, argv []string, timeout time.Duration, stdin io.Reader, inherited ...*os.File) (int, error) {
 	commandCtx, cancelCommand := context.WithTimeout(ctx, timeout)
 	defer cancelCommand()
 	readyRead, readyWrite, err := os.Pipe()
@@ -111,7 +129,7 @@ func runHostCommand(ctx context.Context, argv []string, timeout time.Duration, s
 	commandArgs := append([]string{"-c", hostCommandWrapper, "shiftgate-host-command"}, argv...)
 	cmd := exec.CommandContext(commandCtx, "/bin/sh", commandArgs...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.ExtraFiles = []*os.File{readyWrite}
+	cmd.ExtraFiles = append([]*os.File{readyWrite}, inherited...)
 	ready := make(chan struct{})
 	var readyErr error
 	cmd.Cancel = func() error {
