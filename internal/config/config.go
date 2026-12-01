@@ -79,10 +79,29 @@ type Record struct {
 type RecordSetting bool
 
 func (s *RecordSetting) UnmarshalYAML(n *yaml.Node) error {
-	if n.Kind != yaml.ScalarNode || n.Tag != "!!str" || n.Value != "off" {
-		return fmt.Errorf("line %d: record must be the literal value off", n.Line)
+	for n != nil && n.Kind == yaml.AliasNode {
+		n = n.Alias
+	}
+	if n == nil || n.Kind != yaml.ScalarNode || n.Tag != "!!str" || n.Value != "off" {
+		line := 0
+		if n != nil {
+			line = n.Line
+		}
+		return fmt.Errorf("line %d: record must be the literal value off", line)
 	}
 	*s = true
+	return nil
+}
+
+func validateRecordSettingNode(n *yaml.Node) error {
+	var fields map[string]yaml.Node
+	if err := n.Decode(&fields); err != nil {
+		return err
+	}
+	if record, ok := fields["record"]; ok {
+		var setting RecordSetting
+		return setting.UnmarshalYAML(&record)
+	}
 	return nil
 }
 
@@ -253,7 +272,7 @@ func Load(path string) (*File, error) {
 
 // Parse decodes services.yaml strictly (unknown keys are errors).
 func Parse(b []byte) (*File, error) {
-	if err := validateRecordOverrides(b); err != nil {
+	if err := validateNullServiceRecordOverrides(b); err != nil {
 		return nil, fmt.Errorf("services.yaml: %w", err)
 	}
 	var f File
@@ -280,7 +299,9 @@ func Parse(b []byte) (*File, error) {
 	return &f, nil
 }
 
-func validateRecordOverrides(b []byte) error {
+// yaml.v3 skips UnmarshalYAML for null nodes, so explicitly pass an effective
+// service record null to RecordSetting after merge-key resolution.
+func validateNullServiceRecordOverrides(b []byte) error {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(b, &doc); err != nil {
 		return err
@@ -290,23 +311,24 @@ func validateRecordOverrides(b []byte) error {
 	}
 	root := doc.Content[0]
 	for i := 0; i+1 < len(root.Content); i += 2 {
-		section := root.Content[i]
-		if section.Value != "services" && section.Value != "binaries" {
+		if root.Content[i].Value != "services" || root.Content[i+1].Kind != yaml.SequenceNode {
 			continue
 		}
-		items := root.Content[i+1]
-		if items.Kind != yaml.SequenceNode {
-			continue
-		}
-		for _, item := range items.Content {
-			if item.Kind != yaml.MappingNode {
+		for _, service := range root.Content[i+1].Content {
+			var fields map[string]yaml.Node
+			if err := service.Decode(&fields); err != nil {
+				return err
+			}
+			record, ok := fields["record"]
+			if !ok {
 				continue
 			}
-			for j := 0; j+1 < len(item.Content); j += 2 {
-				key, value := item.Content[j], item.Content[j+1]
-				if key.Value == "record" && (value.Kind != yaml.ScalarNode || value.Tag != "!!str" || value.Value != "off") {
-					return fmt.Errorf("line %d: record must be the literal value off", value.Line)
-				}
+			for record.Kind == yaml.AliasNode {
+				record = *record.Alias
+			}
+			if record.ShortTag() == "!!null" {
+				var setting RecordSetting
+				return setting.UnmarshalYAML(&record)
 			}
 		}
 	}

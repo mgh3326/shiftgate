@@ -81,6 +81,9 @@ func (b *Binary) UnmarshalYAML(n *yaml.Node) error {
 			}
 		}
 	}
+	if err := validateRecordSettingNode(n); err != nil {
+		return err
+	}
 	type decoded Binary
 	return n.Decode((*decoded)(b))
 }

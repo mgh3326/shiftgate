@@ -81,7 +81,7 @@ func (g *Gate) retryRecords(ctx context.Context, service, pendingOp string) {
 		return
 	}
 	for _, entry := range entries {
-		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") || entry.Name() == pendingOp+".json" {
+		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") || isPendingRecord(entry.Name(), pendingOp) {
 			continue
 		}
 		path := filepath.Join(dir, entry.Name())
@@ -117,7 +117,7 @@ func (g *Gate) retryContainerRecords(ctx context.Context, service, pendingOp str
 		if passCtx.Err() != nil {
 			return
 		}
-		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") || entry.Name() == pendingOp+".json" {
+		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") || isPendingRecord(entry.Name(), pendingOp) {
 			continue
 		}
 		path := filepath.Join(dir, entry.Name())
@@ -131,17 +131,9 @@ func (g *Gate) retryContainerRecords(ctx context.Context, service, pendingOp str
 }
 
 func recordPath(dir, opID string, payload []byte) (string, error) {
-	path := filepath.Join(dir, opID+".json")
-	existing, err := os.ReadFile(path)
-	if os.IsNotExist(err) || (err == nil && bytes.Equal(existing, payload)) {
-		return path, nil
-	}
-	if err != nil {
-		return "", err
-	}
 	sum := sha256.Sum256(payload)
-	path = filepath.Join(dir, opID+"-"+hex.EncodeToString(sum[:])+".json")
-	existing, err = os.ReadFile(path)
+	path := filepath.Join(dir, opID+"."+hex.EncodeToString(sum[:])[:8]+".json")
+	existing, err := os.ReadFile(path)
 	if err == nil && !bytes.Equal(existing, payload) {
 		return "", fmt.Errorf("record payload key collision for operation %s", opID)
 	}
@@ -149,6 +141,18 @@ func recordPath(dir, opID string, payload []byte) (string, error) {
 		return "", err
 	}
 	return path, nil
+}
+
+func isPendingRecord(name, pendingOp string) bool {
+	if pendingOp == "" {
+		return false
+	}
+	stem := strings.TrimSuffix(name, ".json")
+	opID, _, hasHash := strings.Cut(stem, ".")
+	if !hasHash {
+		opID = stem
+	}
+	return opID == pendingOp
 }
 
 func (g *Gate) lockRecordQueue(ctx context.Context, service string) (*os.File, error) {
