@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -51,7 +52,15 @@ func TestRecordOverrideOnlyOffExit(t *testing.T) {
 		})
 		t.Run("binary/"+tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "services.yaml")
-			cfg := "binaries:\n  - name: tool\n    record: " + tc.value + "\n    github: owner/repo\n    asset: tool\n    require_status: [deploy-ok]\n    version: ['{candidate}']\n    layout: {file: /tmp/tool}\n"
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			stateDir := filepath.Join(dir, "state")
+			if err := os.Mkdir(stateDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			cfg := fmt.Sprintf("state_dir: %q\n", stateDir) + fmt.Sprintf("binaries:\n  - name: tool\n    record: %s\n    github: owner/repo\n    asset: tool\n    require_status: [deploy-ok]\n    version: ['{candidate}']\n    layout: {file: %q}\n", tc.value, filepath.Join(dir, "tool"))
 			if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
 				t.Fatal(err)
 			}
