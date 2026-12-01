@@ -167,7 +167,14 @@ type Service struct {
 	// RegistryAuthFile is an env-style file with REGISTRY_USERNAME and
 	// REGISTRY_PASSWORD that `follow` reads to resolve tags of a private
 	// image. Unset means anonymous access.
-	RegistryAuthFile string `yaml:"registry_auth_file"`
+	RegistryAuthFile string  `yaml:"registry_auth_file"`
+	Follow           *Follow `yaml:"follow"`
+}
+
+// Follow requires public GitHub commit statuses before deploying a followed digest.
+type Follow struct {
+	RequireStatus []string  `yaml:"require_status"`
+	Recheck       *Duration `yaml:"recheck"`
 }
 
 // Ports holds the host port of each colour.
@@ -304,6 +311,10 @@ func (f *File) defaults() {
 	def(&h.Timeouts.Server, time.Minute)
 	def(&h.Timeouts.HTTPRequest, 10*time.Second)
 	for _, s := range f.Services {
+		if s.Follow != nil && s.Follow.Recheck == nil {
+			recheck := Duration(5 * time.Minute)
+			s.Follow.Recheck = &recheck
+		}
 		if s.Mode == "" {
 			s.Mode = "http"
 		}
@@ -374,6 +385,8 @@ const MaxKeepDigests = 50
 
 // DefaultPullWarnShare warns when more than 80% of image layers are new.
 const DefaultPullWarnShare = 0.8
+
+var followContextRE = regexp.MustCompile(`^[A-Za-z0-9._/ -]{1,100}$`)
 
 var recordTargetRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
@@ -510,6 +523,22 @@ func (f *File) validate() error {
 		}
 		if s.Health.Interval.D() <= 0 || s.Health.Timeout.D() < s.Health.Interval.D() {
 			bad("%s: health.timeout must be at least health.interval", where)
+		}
+		if follow := s.Follow; follow != nil {
+			if s.Static() {
+				bad("%s: a static upstream cannot set follow", where)
+			}
+			if len(follow.RequireStatus) == 0 {
+				bad("%s: follow.require_status must not be empty", where)
+			}
+			for _, status := range follow.RequireStatus {
+				if !followContextRE.MatchString(status) {
+					bad("%s: follow.require_status context %q must match %s", where, status, followContextRE)
+				}
+			}
+			if recheck := follow.Recheck.D(); recheck < time.Minute || recheck > time.Hour {
+				bad("%s: follow.recheck must be between 1m and 1h", where)
+			}
 		}
 		if s.Static() {
 			if _, err := netip.ParseAddrPort(s.Upstream); err != nil {

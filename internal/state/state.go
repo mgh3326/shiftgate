@@ -69,6 +69,14 @@ type Hold struct {
 	At     time.Time `json:"at"`
 }
 
+// FollowGate caches a digest's most recent non-successful status check.
+type FollowGate struct {
+	Digest    string    `json:"digest"`
+	Verdict   string    `json:"verdict"`
+	Reason    string    `json:"reason"`
+	CheckedAt time.Time `json:"checked_at"`
+}
+
 // State is state.json. Active/Previous are committed truth; Pending is the
 // journal of an operation that has not committed (nil when idle).
 type State struct {
@@ -86,6 +94,7 @@ type State struct {
 	LastError         string             `json:"last_error,omitempty"`
 	LastPullReport    *docker.PullReport `json:"last_pull_report,omitempty"`
 	Hold              *Hold              `json:"hold,omitempty"`
+	Gate              *FollowGate        `json:"gate,omitempty"`
 	Pending           *Intent            `json:"pending,omitempty"`
 }
 

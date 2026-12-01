@@ -54,12 +54,13 @@ type Container struct {
 	Labels       map[string]string
 }
 
-// ImageInfo contains Docker's image size, uncompressed layer identities and revision label.
+// ImageInfo contains Docker's image size, uncompressed layer identities and OCI revision and source labels.
 // Docker does not expose per-pull network bytes through `docker image inspect`.
 type ImageInfo struct {
 	Layers   []string `json:"-"`
 	Bytes    int64    `json:"bytes"`
 	Revision string   `json:"-"`
+	Source   string   `json:"-"`
 }
 
 // PullReport compares the pulled image with the previous active image. BytesPulled
@@ -137,7 +138,12 @@ func (c CLI) ImageInfo(ctx context.Context, ref string) (ImageInfo, error) {
 	if err := json.Unmarshal([]byte(out), &raw); err != nil {
 		return ImageInfo{}, fmt.Errorf("docker image inspect %s: %w", ref, err)
 	}
-	return ImageInfo{Layers: raw.RootFS.Layers, Bytes: raw.Size, Revision: raw.Config.Labels["org.opencontainers.image.revision"]}, nil
+	return ImageInfo{
+		Layers:   raw.RootFS.Layers,
+		Bytes:    raw.Size,
+		Revision: raw.Config.Labels["org.opencontainers.image.revision"],
+		Source:   raw.Config.Labels["org.opencontainers.image.source"],
+	}, nil
 }
 
 // ComparePull reports the new image's layer count, layers shared with the
