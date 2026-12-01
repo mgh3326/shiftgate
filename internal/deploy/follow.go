@@ -89,9 +89,14 @@ func (g *Gate) Follow(ctx context.Context, name, tag string) (*FollowResult, err
 		return res, nil
 	}
 	if cur.Hold != nil {
-		// The next gate or deploy state write persists the release.
+		// A new digest ends the hold, including when it is still waiting.
 		g.logf("%s: %s:%s moved past held %s; releasing the hold", name, svc.Image, tag, short(cur.Hold.Digest))
 		cur.Hold = nil
+		if svc.Follow != nil {
+			if err := g.Store.Save(cur); err != nil {
+				return nil, fail(CodeFailed, "release follow hold: %v", err)
+			}
+		}
 	}
 	if svc.Follow != nil {
 		reason, err := g.followStatus(ctx, ss, digest)

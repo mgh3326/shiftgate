@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"regexp"
@@ -63,42 +64,43 @@ func (g *Gate) githubStatus(ctx context.Context, repo, revision string, required
 		base = "https://api.github.com"
 	}
 	endpoint := strings.TrimRight(base, "/") + "/repos/" + repo + "/commits/" + revision + "/status"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return unreadable
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	client := http.Client{
-		Timeout: 10 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return unreadable
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return unreadable
-	}
-	var result struct {
-		Statuses []commitStatus `json:"statuses"`
-	}
-	const maxBody = 1 << 20
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
-	if err != nil || len(body) > maxBody || json.Unmarshal(body, &result) != nil || result.Statuses == nil {
-		return unreadable
+	wanted := make(map[string]bool)
+	for _, name := range required {
+		wanted[strings.ToLower(name)] = true
 	}
 	latest := make(map[string]commitStatus)
-	for _, status := range result.Statuses {
-		if prev, ok := latest[status.Context]; !ok || status.CreatedAt.After(prev.CreatedAt) {
-			latest[status.Context] = status
+	pageURL := endpoint
+	for page := 1; ; page++ {
+		statuses, more, err := githubStatusPage(ctx, &client, pageURL)
+		if err != nil {
+			return unreadable
 		}
+		for _, status := range statuses {
+			key := strings.ToLower(status.Context)
+			if !wanted[key] {
+				continue
+			}
+			if prev, ok := latest[key]; !ok || status.CreatedAt.After(prev.CreatedAt) {
+				latest[key] = status
+			}
+		}
+		if !more || len(latest) == len(wanted) {
+			break
+		}
+		// Use the Link header only to detect another page. Keep the
+		// configured API origin and the original repository and revision.
+		pageURL = fmt.Sprintf("%s?page=%d", endpoint, page+1)
 	}
 	var pending string
 	for _, name := range required {
-		status, found := latest[name]
+		status, found := latest[strings.ToLower(name)]
 		switch {
 		case !found || status.State == "pending":
 			if pending == "" {
@@ -111,4 +113,39 @@ func (g *Gate) githubStatus(ctx context.Context, repo, revision string, required
 		}
 	}
 	return pending
+}
+
+func githubStatusPage(ctx context.Context, client *http.Client, endpoint string) ([]commitStatus, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false, fmt.Errorf("GitHub status: HTTP %d", resp.StatusCode)
+	}
+	var result struct {
+		Statuses []commitStatus `json:"statuses"`
+	}
+	const maxBody = 1 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if len(body) > maxBody || json.Unmarshal(body, &result) != nil || result.Statuses == nil {
+		return nil, false, fmt.Errorf("invalid GitHub status response")
+	}
+	more := false
+	for _, link := range resp.Header.Values("Link") {
+		if strings.Contains(link, `rel="next"`) {
+			more = true
+			break
+		}
+	}
+	return result.Statuses, more, nil
 }

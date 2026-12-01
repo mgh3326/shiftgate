@@ -171,3 +171,58 @@ func TestFollowStatusRechecksAndClearsGate(t *testing.T) {
 		t.Fatalf("new digest state = %+v", s)
 	}
 }
+
+func TestFollowStatusCaseInsensitive(t *testing.T) {
+	h := newHarness(t)
+	reg := withRegistry(t, h)
+	requests := followWithStatuses(t, h, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"statuses":[{"context":"Deploy-OK","state":"success"},{"context":"lint","state":"success"}]}`)
+	})
+	h.cfg.Services[0].Follow.RequireStatus[1] = "LINT"
+	h.docker.imageInfo[digest(1)] = docker.ImageInfo{Revision: revision1, Source: followSource}
+	reg.push("main", digest(1))
+	if r, err := follow(t, h); err != nil || r.Action != deploy.FollowDeployed || requests.Load() != 1 {
+		t.Fatalf("follow = %+v, %v, requests=%d", r, err, requests.Load())
+	}
+}
+
+func TestFollowStatusPagination(t *testing.T) {
+	h := newHarness(t)
+	reg := withRegistry(t, h)
+	requests := followWithStatuses(t, h, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("page") {
+		case "":
+			w.Header().Set("Link", `<https://api.github.com/repositories/1/commits/sha/status?page=2>; rel="next"`)
+			fmt.Fprint(w, `{"statuses":[{"context":"deploy-ok","state":"success"}]}`)
+		case "2":
+			fmt.Fprint(w, `{"statuses":[{"context":"lint","state":"success"}]}`)
+		default:
+			t.Errorf("unexpected page %s", r.URL.RawQuery)
+		}
+	})
+	h.docker.imageInfo[digest(1)] = docker.ImageInfo{Revision: revision1, Source: followSource}
+	reg.push("main", digest(1))
+	if r, err := follow(t, h); err != nil || r.Action != deploy.FollowDeployed || requests.Load() != 2 {
+		t.Fatalf("follow = %+v, %v, requests=%d", r, err, requests.Load())
+	}
+}
+
+func TestFollowCachedWaitReleasesHold(t *testing.T) {
+	h := newHarness(t)
+	reg := withRegistry(t, h)
+	requests := followWithStatuses(t, h, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"statuses":[]}`)
+	})
+	h.docker.imageInfo[digest(1)] = docker.ImageInfo{Revision: revision1, Source: followSource}
+	reg.push("main", digest(1))
+	checkWaiting(t, h, "status_pending:deploy-ok")
+	s := h.state()
+	s.Hold = &state.Hold{Digest: digest(2), Reason: "rolled_back"}
+	if err := h.store.Save(s); err != nil {
+		t.Fatal(err)
+	}
+	checkWaiting(t, h, "status_pending:deploy-ok")
+	if requests.Load() != 1 || !h.state().Gate.CheckedAt.Equal(s.Gate.CheckedAt) {
+		t.Fatal("cached wait refreshed the status check")
+	}
+}
