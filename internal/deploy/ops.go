@@ -422,6 +422,9 @@ func (g *Gate) waitForReload(ctx context.Context, wait time.Duration, oldPID *in
 				}
 			}
 			if err != nil {
+				if waitCtx.Err() != nil && oldPID != nil && !workerReady {
+					break // this request did not return a runtime observation
+				}
 				failedBackend, backendErr, allReady = backend, err, false
 			}
 		}
