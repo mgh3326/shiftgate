@@ -164,6 +164,7 @@ services:
     registry_auth_file: /etc/shiftgate/registry.env  # optional; for `follow` on a private image
 
     follow:                        # optional; require public GitHub commit statuses
+      github: example/web          # required public GitHub repository (owner/repo)
       require_status: [deploy-ok]  # non-empty list; every context must be successful
       recheck: 5m                  # default 5m; allowed 1m–1h
 
@@ -176,7 +177,9 @@ services:
 `run_args` may not set flags that shiftgate manages: `--name`, `--label`,
 `--network`, `-p`, `--env-file`, `-e`, `--restart`, `-d`, `--rm`,
 `--privileged`, `--entrypoint`, `--cap-add`, `--log-driver`, `--log-opt` and
-similar.
+similar. With `follow.require_status` enabled, `run_args` and
+`pre_deploy.args` also refuse `--platform` because the status check
+inspects the host's variant.
 
 ## Deploy records
 
@@ -318,7 +321,12 @@ With `follow.require_status` configured, shiftgate pulls the candidate
 digest and uses its OCI labels `org.opencontainers.image.revision` (a
 40-character commit SHA) and `org.opencontainers.image.source` (a public
 `https://github.com/<owner>/<repo>` URL with an optional `.git` suffix).
-Every listed commit status context must report `success` before deployment.
+The source repository must match `follow.github` case-insensitively.
+A mismatch returns `waiting (source_mismatch)` without a GitHub request.
+Shiftgate requests statuses from the configured repository. Every listed
+commit status context must report `success` in the same response before
+deployment. Shiftgate requests GitHub's maximum page size of 100. A required
+context absent from that response keeps the digest waiting.
 Missing labels, pending or failed statuses, and GitHub read errors produce
 `waiting` with exit 0. Shiftgate stores the waiting result in `state.json`
 and reuses it for that digest until `recheck` elapses. A new digest gets a

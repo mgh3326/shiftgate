@@ -173,6 +173,7 @@ type Service struct {
 
 // Follow requires public GitHub commit statuses before deploying a followed digest.
 type Follow struct {
+	GitHub        string    `yaml:"github"`
 	RequireStatus []string  `yaml:"require_status"`
 	Recheck       *Duration `yaml:"recheck"`
 }
@@ -386,6 +387,8 @@ const MaxKeepDigests = 50
 // DefaultPullWarnShare warns when more than 80% of image layers are new.
 const DefaultPullWarnShare = 0.8
 
+var followGitHubRE = regexp.MustCompile(`^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$`)
+
 var followContextRE = regexp.MustCompile(`^[A-Za-z0-9._/ -]{1,100}$`)
 
 var recordTargetRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
@@ -528,6 +531,13 @@ func (f *File) validate() error {
 			if s.Static() {
 				bad("%s: a static upstream cannot set follow", where)
 			}
+			if !followGitHubRE.MatchString(follow.GitHub) {
+				bad("%s: follow.github must be an owner/repo matching %s", where, followGitHubRE)
+			}
+			if slices.ContainsFunc(s.RunArgs, isPlatformFlag) ||
+				(s.PreDeploy != nil && slices.ContainsFunc(s.PreDeploy.Args, isPlatformFlag)) {
+				bad("%s: follow.require_status cannot be combined with --platform: the status check inspects the host's variant", where)
+			}
 			if len(follow.RequireStatus) == 0 {
 				bad("%s: follow.require_status must not be empty", where)
 			}
@@ -632,6 +642,11 @@ func (f *File) validate() error {
 		return errors.Join(append([]error{errConfig}, errs...)...)
 	}
 	return nil
+}
+
+func isPlatformFlag(arg string) bool {
+	flag, _, _ := strings.Cut(arg, "=")
+	return flag == "--platform"
 }
 
 // managedFlag returns the managed docker flag that arg sets, or "".

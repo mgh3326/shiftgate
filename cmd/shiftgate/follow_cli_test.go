@@ -10,8 +10,7 @@ import (
 	"github.com/mgh3326/shiftgate/internal/deploy"
 )
 
-func TestCLIFollowInvalidConfig(t *testing.T) {
-	const yaml = `
+const followCLIConfig = `
 haproxy:
   allowed_binds: ["127.0.0.1"]
 services:
@@ -20,15 +19,17 @@ services:
     binds: ["127.0.0.1:8080"]
     ports: {blue: 18080, green: 18081}
     health: {http: /healthz}
-    follow: `
+`
+
+func TestCLIFollowInvalidConfig(t *testing.T) {
 	for _, block := range []string{
-		`{require_status: []}`,
-		`{require_status: ["deploy\nok"]}`,
-		`{require_status: [deploy-ok], recheck: 30s}`,
+		`    follow: {github: example/web, require_status: []}`,
+		`    follow: {github: example/web, require_status: ["deploy\nok"]}`,
+		`    follow: {github: example/web, require_status: [deploy-ok], recheck: 30s}`,
 	} {
 		t.Run(block, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "services.yaml")
-			if err := os.WriteFile(path, []byte(yaml+block+"\n"), 0o600); err != nil {
+			if err := os.WriteFile(path, []byte(followCLIConfig+block+"\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			code, out := (cli{t: t, config: path}).run("follow", "web", "--tag", "main")
@@ -47,5 +48,29 @@ func TestCLIFollowWaitingOutput(t *testing.T) {
 	})
 	if want := "follow web: main is sha256:aaaaaaaaaaaa, waiting (status_pending:deploy-ok)\n"; out.String() != want {
 		t.Fatalf("output = %q, want %q", out.String(), want)
+	}
+}
+
+func TestCLIFollowRepositoryAndPlatformValidation(t *testing.T) {
+	const follow = "    follow: {github: example/web, require_status: [deploy-ok]}\n"
+	const platformError = "follow.require_status cannot be combined with --platform: the status check inspects the host's variant"
+	for _, tc := range []struct{ name, service, message string }{
+		{"missing repo", "    follow: {require_status: [deploy-ok]}", "follow.github"},
+		{"invalid repo", "    follow: {github: https://github.com/example/web, require_status: [deploy-ok]}", "follow.github"},
+		{"run_args separate", follow + "    run_args: [--platform, linux/arm64]", platformError},
+		{"run_args equals", follow + "    run_args: [--platform=linux/arm64]", platformError},
+		{"pre_deploy separate", follow + "    pre_deploy: {args: [--platform, linux/arm64]}", platformError},
+		{"pre_deploy equals", follow + "    pre_deploy: {args: [--platform=linux/arm64]}", platformError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "services.yaml")
+			if err := os.WriteFile(path, []byte(followCLIConfig+tc.service+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			code, out := (cli{t: t, config: path}).run("follow", "web")
+			if code != 78 || !strings.Contains(out, tc.message) {
+				t.Fatalf("want exit 78 containing %q, got %d: %s", tc.message, code, out)
+			}
+		})
 	}
 }

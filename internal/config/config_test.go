@@ -206,14 +206,14 @@ func TestFollowConfig(t *testing.T) {
 		name, block, invalid string
 		recheck              time.Duration
 	}{
-		{"default", "{require_status: [deploy-ok, 'CI / test_1.0']}", "", 5 * time.Minute},
-		{"minimum", "{require_status: [deploy-ok], recheck: 1m}", "", time.Minute},
-		{"maximum", "{require_status: [deploy-ok], recheck: 1h}", "", time.Hour},
-		{"empty list", "{require_status: []}", "follow.require_status", 0},
-		{"newline", `{require_status: ["deploy\nok"]}`, "follow.require_status", 0},
-		{"too short", "{require_status: [deploy-ok], recheck: 30s}", "follow.recheck", 0},
-		{"zero", "{require_status: [deploy-ok], recheck: 0s}", "follow.recheck", 0},
-		{"too long", "{require_status: [deploy-ok], recheck: 61m}", "follow.recheck", 0},
+		{"default", "{github: example/web, require_status: [deploy-ok, 'CI / test_1.0']}", "", 5 * time.Minute},
+		{"minimum", "{github: example/web, require_status: [deploy-ok], recheck: 1m}", "", time.Minute},
+		{"maximum", "{github: example/web, require_status: [deploy-ok], recheck: 1h}", "", time.Hour},
+		{"empty list", "{github: example/web, require_status: []}", "follow.require_status", 0},
+		{"newline", `{github: example/web, require_status: ["deploy\nok"]}`, "follow.require_status", 0},
+		{"too short", "{github: example/web, require_status: [deploy-ok], recheck: 30s}", "follow.recheck", 0},
+		{"zero", "{github: example/web, require_status: [deploy-ok], recheck: 0s}", "follow.recheck", 0},
+		{"too long", "{github: example/web, require_status: [deploy-ok], recheck: 61m}", "follow.recheck", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, err := config.Parse([]byte(base + "    follow: " + tc.block + "\n"))
@@ -227,7 +227,7 @@ func TestFollowConfig(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := cfg.Services[0].Follow
-			if got.Recheck.D() != tc.recheck || got.RequireStatus[0] != "deploy-ok" {
+			if got.GitHub != "example/web" || got.Recheck.D() != tc.recheck || got.RequireStatus[0] != "deploy-ok" {
 				t.Fatalf("unexpected follow config: %+v", got)
 			}
 		})

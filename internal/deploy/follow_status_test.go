@@ -19,7 +19,7 @@ const followSource = "https://github.com/example/web.git"
 func followWithStatuses(t *testing.T, h *harness, serve http.HandlerFunc) *atomic.Int32 {
 	t.Helper()
 	recheck := config.Duration(5 * time.Minute)
-	h.cfg.Services[0].Follow = &config.Follow{RequireStatus: []string{"deploy-ok", "lint"}, Recheck: &recheck}
+	h.cfg.Services[0].Follow = &config.Follow{GitHub: "example/web", RequireStatus: []string{"deploy-ok", "lint"}, Recheck: &recheck}
 	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
@@ -95,6 +95,7 @@ func TestFollowStatusWaiting(t *testing.T) {
 		{"missing revision", "", followSource, 0, "", "no_revision", 0},
 		{"invalid revision", "not-a-sha", followSource, 0, "", "no_revision", 0},
 		{"missing source", revision1, "", 0, "", "no_source", 0},
+		{"source mismatch", revision1, "https://github.com/other/web", 0, "", "source_mismatch", 0},
 		{"invalid source", revision1, "https://github.com/example/../web", 0, "", "no_source", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -186,23 +187,20 @@ func TestFollowStatusCaseInsensitive(t *testing.T) {
 	}
 }
 
-func TestFollowStatusPagination(t *testing.T) {
+func TestFollowStatusRequestsMaximumPage(t *testing.T) {
 	h := newHarness(t)
 	reg := withRegistry(t, h)
 	requests := followWithStatuses(t, h, func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Query().Get("page") {
-		case "":
+		if r.URL.Query().Get("per_page") != "100" {
 			w.Header().Set("Link", `<https://api.github.com/repositories/1/commits/sha/status?page=2>; rel="next"`)
 			fmt.Fprint(w, `{"statuses":[{"context":"deploy-ok","state":"success"}]}`)
-		case "2":
-			fmt.Fprint(w, `{"statuses":[{"context":"lint","state":"success"}]}`)
-		default:
-			t.Errorf("unexpected page %s", r.URL.RawQuery)
+			return
 		}
+		fmt.Fprint(w, passedStatuses)
 	})
 	h.docker.imageInfo[digest(1)] = docker.ImageInfo{Revision: revision1, Source: followSource}
 	reg.push("main", digest(1))
-	if r, err := follow(t, h); err != nil || r.Action != deploy.FollowDeployed || requests.Load() != 2 {
+	if r, err := follow(t, h); err != nil || r.Action != deploy.FollowDeployed || requests.Load() != 1 {
 		t.Fatalf("follow = %+v, %v, requests=%d", r, err, requests.Load())
 	}
 }
@@ -224,5 +222,65 @@ func TestFollowCachedWaitReleasesHold(t *testing.T) {
 	checkWaiting(t, h, "status_pending:deploy-ok")
 	if requests.Load() != 1 || !h.state().Gate.CheckedAt.Equal(s.Gate.CheckedAt) {
 		t.Fatal("cached wait refreshed the status check")
+	}
+}
+
+func TestFollowStatusUsesConfiguredRepository(t *testing.T) {
+	h := newHarness(t)
+	reg := withRegistry(t, h)
+	requests := followWithStatuses(t, h, func(w http.ResponseWriter, r *http.Request) {
+		if want := "/repos/example/web/commits/" + revision1 + "/status"; r.URL.Path != want {
+			t.Errorf("GitHub path = %s, want %s", r.URL.Path, want)
+		}
+		fmt.Fprint(w, passedStatuses)
+	})
+	h.docker.imageInfo[digest(1)] = docker.ImageInfo{Revision: revision1, Source: "https://github.com/Example/WEB.git"}
+	reg.push("main", digest(1))
+	if r, err := follow(t, h); err != nil || r.Action != deploy.FollowDeployed || requests.Load() != 1 {
+		t.Fatalf("follow = %+v, %v, requests=%d", r, err, requests.Load())
+	}
+}
+
+func TestFollowStatusImageErrorPreservesHold(t *testing.T) {
+	h := newHarness(t)
+	reg := withRegistry(t, h)
+	requests := followWithStatuses(t, h, func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected GitHub request: %s", r.URL.Path)
+	})
+	held := &state.Hold{Digest: digest(1), Reason: "rolled_back"}
+	if err := h.store.Save(&state.State{Service: "web", Hold: held}); err != nil {
+		t.Fatal(err)
+	}
+	reg.push("main", digest(2))
+	for _, pullErr := range []error{fmt.Errorf("pull failed"), nil} {
+		h.docker.pullErr = pullErr
+		if r, err := follow(t, h); err == nil || r != nil {
+			t.Fatalf("expected pull or inspect error, got %+v, %v", r, err)
+		}
+		if got := h.state().Hold; got == nil || got.Digest != held.Digest {
+			t.Fatalf("hold = %+v, want digest %s", got, held.Digest)
+		}
+	}
+	if requests.Load() != 0 {
+		t.Fatalf("requests = %d, want 0", requests.Load())
+	}
+}
+
+func TestFollowStatusDoesNotCombinePages(t *testing.T) {
+	h := newHarness(t)
+	reg := withRegistry(t, h)
+	requests := followWithStatuses(t, h, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") == "2" {
+			fmt.Fprint(w, `{"statuses":[{"context":"lint","state":"success"}]}`)
+			return
+		}
+		w.Header().Set("Link", `<https://api.github.com/repositories/1/commits/sha/status?page=2>; rel="next"`)
+		fmt.Fprint(w, `{"statuses":[{"context":"deploy-ok","state":"success"}]}`)
+	})
+	h.docker.imageInfo[digest(1)] = docker.ImageInfo{Revision: revision1, Source: followSource}
+	reg.push("main", digest(1))
+	checkWaiting(t, h, "status_pending:lint")
+	if requests.Load() != 1 {
+		t.Fatalf("requests = %d, want 1", requests.Load())
 	}
 }
