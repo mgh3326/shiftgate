@@ -92,7 +92,7 @@ func (g *Gate) sendRecord(ctx context.Context, svc *config.Service, swap state.S
 	return nil
 }
 
-func runRecordCommand(ctx context.Context, hook *config.Record, payload []byte) error {
+func runRecordCommand(ctx context.Context, hook *config.Record, payload []byte, inherited ...*os.File) error {
 	commandCtx, cancelCommand := context.WithTimeout(ctx, hook.Timeout.D())
 	defer cancelCommand()
 	readyRead, readyWrite, err := os.Pipe()
@@ -103,7 +103,7 @@ func runRecordCommand(ctx context.Context, hook *config.Record, payload []byte) 
 	commandArgs := append([]string{"-c", recordCommandWrapper, "shiftgate-record", hook.Command[0]}, hook.Command[1:]...)
 	cmd := exec.CommandContext(commandCtx, "/bin/sh", commandArgs...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.ExtraFiles = []*os.File{readyWrite}
+	cmd.ExtraFiles = append([]*os.File{readyWrite}, inherited...)
 	ready := make(chan struct{})
 	var readyErr error
 	cmd.Cancel = func() error {

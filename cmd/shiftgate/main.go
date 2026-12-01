@@ -436,6 +436,9 @@ func printStatus(w io.Writer, all []deploy.ServiceStatus, asJSON bool) {
 					result += "/" + b.Pending.RollbackStep
 				}
 			}
+			if b.Locked {
+				result = strings.TrimSpace(result + " (locked)")
+			}
 		}
 		if st := s.State; st != nil {
 			if st.Active != nil {

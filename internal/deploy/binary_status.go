@@ -18,6 +18,7 @@ type BinaryStatus struct {
 	Gate         *state.BinaryGate    `json:"gate"`
 	LastOp       *state.BinaryOp      `json:"last_op"`
 	Pending      *BinaryPendingStatus `json:"pending,omitempty"`
+	Locked       bool                 `json:"locked,omitempty"`
 	Errors       []string             `json:"errors,omitempty"`
 }
 
@@ -31,6 +32,11 @@ type BinaryPendingStatus struct {
 
 func (g *Gate) BinaryStatus(name string) BinaryStatus {
 	result := BinaryStatus{Name: name, Kind: "binary"}
+	locked, err := g.Store.ServiceLocked(name)
+	if err != nil {
+		result.Errors = append(result.Errors, err.Error())
+	}
+	result.Locked = locked
 	cur, err := g.Store.LoadBinary(name)
 	if err != nil {
 		if !errors.Is(err, state.ErrNoState) {

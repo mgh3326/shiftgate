@@ -25,7 +25,7 @@ func (r *binaryRun) hook(ctx context.Context, p *state.BinaryIntent, phase, name
 		unit = r.bin.Unit.Name
 	}
 	argv := r.binaryArgv(template, p.Candidate, p.OpID, phase, previousTag, "{unit}", unit, "{pid}", strconv.Itoa(pid))
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd := r.binaryCommand(ctx, argv)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)

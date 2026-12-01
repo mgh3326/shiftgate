@@ -2,11 +2,15 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/mgh3326/shiftgate/internal/config"
 	"github.com/mgh3326/shiftgate/internal/state"
@@ -165,6 +169,136 @@ echo private-hook-stderr >&2
 	}
 	if code, output := c.run("recover", "tool"); code != 0 || output != "recover tool: v1.0.0 idle\n" {
 		t.Fatalf("second recover = %d, %q", code, output)
+	}
+}
+
+func TestCLIBinaryOrphanRestartRetainsLock(t *testing.T) {
+	c := binaryCLI(t, binaryEntry+`
+    unit: {name: tool.service, scope: user}
+    restart: [/unused/restart, /unused, "{op_id}"]
+`)
+	dir := filepath.Dir(c.config)
+	t.Setenv("PATH", dir+":/usr/bin:/bin")
+	marker := filepath.Join(dir, "orphan-ready")
+	release := filepath.Join(dir, "orphan-release")
+	parent := exec.Command(binary, "--config", c.config, "recover", "tool")
+	t.Cleanup(func() { _ = os.WriteFile(release, nil, 0o600) })
+	for name, script := range map[string]string{
+		"systemctl": `#!/bin/sh
+printf 'ActiveState=active\nMainPID=45\n'
+`,
+		"restart": `#!/bin/sh
+set -eu
+[ "$2" = 0123456789abcdef ]
+if mkdir "$1/first-restart" 2>/dev/null; then
+    inherited=no
+    if ( : <&3 ) 2>/dev/null; then inherited=yes; fi
+    printf '%s %s\n' "$$" "$inherited" > "$1/orphan-ready.tmp"
+    mv "$1/orphan-ready.tmp" "$1/orphan-ready"
+    i=0
+    while [ ! -e "$1/orphan-release" ] && [ "$i" -lt 300 ]; do
+        /bin/sleep 0.05
+        i=$((i+1))
+    done
+fi
+`,
+		"tool": "#!/bin/sh\necho v1.0.0\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := state.Store{Dir: filepath.Join(dir, "state")}
+	if err := store.SaveBinary("tool", &state.BinaryState{
+		InstalledTag: "v1.0.0",
+		Pending: &state.BinaryIntent{
+			OpID: "0123456789abcdef", Op: "follow", Tag: "v1.1.0", Phase: state.BinaryRollingBack,
+			InstallPath: filepath.Join(dir, "tool"), RollbackStep: "restart",
+			Failure: &state.BinaryFailure{Reason: "health_failed", Step: "9", Name: "ready", Detail: "ready rc 7"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := parent.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waited := false
+	t.Cleanup(func() {
+		if !waited {
+			_ = parent.Process.Kill()
+			_ = parent.Wait()
+		}
+	})
+	var hookPID int
+	var inherited string
+	released := false
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		data, err := os.ReadFile(marker)
+		if err == nil {
+			if _, err := fmt.Sscanf(string(data), "%d %s", &hookPID, &inherited); err != nil || hookPID <= 0 {
+				t.Fatalf("malformed restart marker: %q (%v)", data, err)
+			}
+			t.Cleanup(func() {
+				if !released {
+					_ = syscall.Kill(hookPID, syscall.SIGKILL)
+				}
+			})
+			break
+		}
+		if !os.IsNotExist(err) || time.Now().After(deadline) {
+			t.Fatalf("wait for restart child: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := parent.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	err := parent.Wait()
+	waited = true
+	if exit, ok := err.(*exec.ExitError); !ok || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+		t.Fatalf("parent was not SIGKILLed: %v", err)
+	}
+
+	tryLock := func() error {
+		lock, err := os.Open(filepath.Join(store.Dir, "tool", "lock"))
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		return syscall.Flock(int(lock.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+	}
+	if inherited != "yes" {
+		t.Errorf("restart child did not have the inherited descriptor: %q", inherited)
+	}
+	if err := tryLock(); !errors.Is(err, syscall.EWOULDBLOCK) {
+		t.Errorf("independent flock while orphan is alive = %v, want EWOULDBLOCK", err)
+	}
+	if code, out := c.run("status", "--json"); code != 0 || !strings.Contains(out, `"locked": true`) {
+		t.Errorf("status while orphan is alive = %d, %q", code, out)
+	}
+	for _, op := range []string{"follow", "recover"} {
+		if code, out := c.run(op, "tool"); code != 75 {
+			t.Errorf("%s while orphan is alive = %d, %q, want exit 75", op, code, out)
+		}
+	}
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		err := tryLock()
+		if err == nil {
+			released = true
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) || time.Now().After(deadline) {
+			t.Fatalf("lock did not clear after releasing the orphan: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if code, out := c.run("recover", "tool"); code != 1 || !strings.Contains(out, "health_failed") {
+		t.Errorf("recover after orphan exits = %d, %q, want rollback completion", code, out)
 	}
 }
 

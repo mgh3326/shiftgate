@@ -45,6 +45,7 @@ type binaryRun struct {
 	*Gate
 	bin  *config.Binary
 	cur  *state.BinaryState
+	lock *state.Lock
 	path string
 	root installDirectory
 }
@@ -65,7 +66,7 @@ func (g *Gate) beginBinary(name string) (*binaryRun, *state.Lock, error) {
 		_ = lock.Unlock()
 		return nil, nil, fail(CodeFailed, "%v", err)
 	}
-	return &binaryRun{Gate: g, bin: bin, cur: cur, path: bin.Layout.File}, lock, nil
+	return &binaryRun{Gate: g, bin: bin, cur: cur, lock: lock, path: bin.Layout.File}, lock, nil
 }
 
 func (r *binaryRun) save() error { return r.Store.SaveBinary(r.bin.Name, r.cur) }
@@ -97,9 +98,17 @@ func (r *binaryRun) adopt(ctx context.Context) error {
 	return r.save()
 }
 
+func (r *binaryRun) binaryCommand(ctx context.Context, argv []string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	// If Shiftgate is killed, the child keeps other operations out until
+	// it exits. ExtraFiles leaves close-on-exec set in the parent.
+	cmd.ExtraFiles = []*os.File{r.lock.File()}
+	return cmd
+}
+
 func (r *binaryRun) version(ctx context.Context, candidate state.BinaryRelease, opID, phase, previousTag string) (string, error) {
 	argv := r.binaryArgv(r.bin.Version, candidate, opID, phase, previousTag)
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd := r.binaryCommand(ctx, argv)
 	cmd.WaitDelay = time.Second
 	var out versionOutput
 	cmd.Stdout = &out
@@ -178,7 +187,7 @@ func (g *Gate) runBinary(ctx context.Context, name, op, tag string) (*BinaryResu
 	if p := r.cur.Pending; p != nil {
 		return nil, r.recoveryError("unfinished %s (op %s, phase %s)", p.Op, p.OpID, p.Phase)
 	}
-	g.retryRecords(ctx, name, "")
+	r.retryRecords(ctx, name, "")
 	if hold := r.cur.ManualHold; op == "follow" && hold != nil {
 		return r.result(FollowHeld, "", "manual: "+hold.Reason), nil
 	}

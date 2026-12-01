@@ -311,12 +311,16 @@ var ErrLocked = errors.New("locked by another shiftgate operation")
 // Lock is a held flock(2) lock; Unlock releases it.
 type Lock struct{ f *os.File }
 
-// Unlock releases the lock.
+// File lends the descriptor to a child via exec.Cmd.ExtraFiles. The
+// caller must not close it. The lock lives until the last copy is closed.
+func (l *Lock) File() *os.File { return l.f }
+
+// Unlock closes this holder's descriptor.
 func (l *Lock) Unlock() error {
 	if l == nil || l.f == nil {
 		return nil
 	}
-	err := l.f.Close() // closing the descriptor releases the flock
+	err := l.f.Close()
 	l.f = nil
 	return err
 }
@@ -346,6 +350,23 @@ func (st Store) LockService(svc string) (*Lock, error) {
 		return nil, fmt.Errorf("service %s: %w", svc, ErrLocked)
 	}
 	return l, err
+}
+
+// ServiceLocked probes the existing lock file without creating service state.
+func (st Store) ServiceLocked(svc string) (bool, error) {
+	f, err := os.Open(filepath.Join(st.serviceDir(svc), "lock"))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return true, nil
+	}
+	return false, err
 }
 
 // LockHost takes the host coordination lock: shared for deploy/rollback,
