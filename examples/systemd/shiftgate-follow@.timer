@@ -1,0 +1,11 @@
+[Unit]
+Description=Run shiftgate follow for %i
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=60s
+AccuracySec=5s
+Unit=shiftgate-follow@%i.service
+
+[Install]
+WantedBy=timers.target

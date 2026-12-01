@@ -1,0 +1,10 @@
+[Unit]
+Description=shiftgate follow for %i
+OnFailure=shiftgate-notify@%n.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/shiftgate/follow/%i.env
+ExecStart=/usr/local/bin/shiftgate follow %i --tag ${TAG}
+SuccessExitStatus=75
+TimeoutStartSec=30min
