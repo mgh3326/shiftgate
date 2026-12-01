@@ -73,9 +73,12 @@ binaries:
     keep: 3                               # previous binaries kept (file: <path>.prev-<tag>; symlink: old targets)
     unit: {name: mergewake.service, scope: user}   # scope user|system; shiftgate reads ActiveState and MainPID with systemctl show
     hooks:                                # every hook: argv, no shell; {candidate} {path} {tag} {previous_tag}; health also gets {pid} (the unit's MainPID)
-      preflight: [["{candidate}", "catalog", "list"]]   # candidate runs against live data; nothing changed yet
-      gate: ["panewire", "hub", "restart-gate"]        # 0 go, 3 wait, anything else = not now
+      preflight:                                        # candidate runs against live data; nothing changed yet
+        - ["{candidate}", "catalog", "list"]
+        - ["{candidate}", "plan", "--grade", "B", "--t", "T2", "--role", "implementer", "--json"]
+      gate: ["/usr/local/bin/panewire", "hub", "restart-gate"]   # 0 go, 3 wait, anything else = not now
       before_start: [["bash", "/home/opc/panewire-hub/bin/predeploy-dump.sh", "{tag}"]]  # after stop, before start
+      ready: ["/usr/local/bin/panewire", "hub", "ready", "--timeout", "3m"]   # one-shot, after start, before the window; 0 = ready (bounded by its own timeout and by `timeout`)
       health: ["/home/opc/.local/bin/mergewake-health", "{pid}"]   # 0 = healthy; run each interval during the window
     stop: ["sudo", "-n", "systemctl", "stop", "panewire-hub"]      # optional; without it, `restart` is used
     start: ["sudo", "-n", "systemctl", "start", "panewire-hub"]
@@ -119,7 +122,7 @@ every step recoverable after a crash.
 | 6 | `gate` hook (H3, H4): 3 = wait; other non-zero = not now | the same | — (file kept for the next tick) | 0 (`waiting gate`) / 1 | no | no | only on non-zero other than 3 |
 | 7 | write intent `phase: installing`; keep previous (M5, H11); place the candidate (file: write `<path>.new` in the same directory, chmod, `restorecon` if SELinux is on (H6), rename over `<path>` (M6); symlink: install `<dir>/<name>`, label, nothing switched yet) | previous kept; new file placed | file layout: rename previous back; symlink: remove the new file | 3 if the undo fails, else 1 | yes `install_failed` | yes, failure | OnFailure |
 | 8 | `stop` (when set); `before_start` hooks (H5); switch the symlink; `start` — or `restart` (M8) | **service restarted on the new binary** | rollback (step 10) | — | — | — | — |
-| 9 | health window (M8, M9, H8): the unit stays `active` with one MainPID for the whole window (core), and the `health` hook passes every interval | the same | rollback (step 10) | — | — | — | — |
+| 9 | `ready` hook once, if set (H8's six-in-a-row, H9's nodes back): non-zero = unhealthy. Then the health window (M8, M9, H8): the unit stays `active` with one MainPID for the whole window (core), and the `health` hook passes every interval | the same | rollback (step 10) | — | — | — | — |
 | 10 | rollback on failure in 8 or 9 (M10, H11): put the previous binary back (rename / symlink), restart, run the health window once more on it | previous restored | — | 1 if the previous is healthy | **yes** `health_failed` | yes, failure, `failed_step` named | OnFailure (one) |
 | 10b | the previous also fails health (M11) | both tried | nothing more; no loop | 3 | yes | yes, failure | OnFailure (one) |
 | 11 | success: clear intent, commit `installed_tag`, prune kept files beyond `keep` | done | — | 0 (`deployed`) | no | yes, success (M12, H12) | none (M13) |
@@ -154,11 +157,11 @@ command, run by shiftgate at the named step; shiftgate judges only its rc.
 | H2 | the candidate works against live data before anything changes (`catalog list`, `plan`) | 5 | hook (`preflight`) | hub |
 | H3 | no node mid-landing a hub spawn | 6 | hook (`gate`: `panewire hub restart-gate`, panewire hk 7700) | hub |
 | H4 | no live reviewer job loses its result | 6 | hook (the same `gate`) | hub |
-| H5 | a non-empty MySQL dump after stop, before start | 8 | hook (`before_start`) | hub |
+| H5 | a non-empty MySQL dump after stop, before start | 8 | hook (`before_start`: panewire's `bin/predeploy-dump.sh {tag}`, panewire hk 7728) | hub |
 | H6 | SELinux label `bin_t` on the placed file | 7 | core (`restorecon` when SELinux is enabled, then check the label) | all on oci |
 | H7 | migrations apply once, at start, additive | 8 | not shiftgate's: the hub does it; a non-additive one is held by its design session (`hold`) | hub |
-| H8 | `is-active` and `/healthz` for 6 checks 5 s apart within 2 min | 9 | hook (`health`); window core | hub |
-| H9 | placement ADMITTED with the expected hosts back within 3 min | 9 | hook (`health`) | hub |
+| H8 | `is-active` and `/healthz` for 6 checks 5 s apart within 2 min | 9 | hook (`ready`: `panewire hub ready`, panewire hk 7728); then `health` = `/healthz` only, every interval; `is-active` core | hub |
+| H9 | placement ADMITTED with the expected hosts back within 3 min | 9 | hook (`ready`, the same command) | hub |
 | H10 | ERROR line count recorded | 11 | hook output is not printed, so this moves to the hub's own log; the record's `failed_step` covers failures | hub |
 | S1 | a new shiftgate binary renders byte-identical HAProxy config and reads the same state as the running one, with no op pending | 5 | hook (`preflight`: `examples/self/preflight.sh {candidate}`, the check run by hand on 2026-12-01 for v0.3.0 and v0.4.0) | shiftgate |
 | S2 | the running process is never the one being replaced mid-flip | 0 | core: the self-follow takes the host lock, so no deploy, render or prune of any service runs meanwhile | shiftgate |
@@ -175,7 +178,7 @@ table 2 and table 6 in its brief.
   Tracer: shiftgate's own binary into a temp `file:` layout in tests, with a
   fake GitHub web and API server. Grade A+, T3.
 - **7697b: restart, health window, automatic rollback, `preflight` and `gate` hooks.**
-  Steps 5, 6, 8-10b. Tracer: a fake unit command in tests; then mergewake (hk 7698). Grade A+, T3.
+  Steps 5, 6, 8-10b, including the one-shot `ready` hook. Tracer: a fake unit command in tests; then mergewake (hk 7698). Grade A+, T3.
 - **7697c: `symlink` layout, `stop`/`start` split, `before_start` hook, SELinux.**
   Tracer: the hub (hk 7699, after panewire hk 7700). Grade A, T3.
 
