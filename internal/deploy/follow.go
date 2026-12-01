@@ -100,12 +100,22 @@ func (g *Gate) Follow(ctx context.Context, name, tag string) (*FollowResult, err
 	upToDate := cur.Active != nil && cur.Active.Digest == digest
 	held := cur.Hold != nil && cur.Hold.Digest == digest
 	clearGate := cur.Gate != nil && cur.Gate.Digest != digest
+	releasedHold := cur.Hold
+	saveClearedGate := func() error {
+		// Clearing the gate alone must preserve the committed hold.
+		cleared := *cur
+		cleared.Hold = releasedHold
+		if err := g.Store.Save(&cleared); err != nil {
+			return fail(CodeFailed, "clear follow gate: %v", err)
+		}
+		return nil
+	}
 	if clearGate {
 		cur.Gate = nil
 		// Keep the committed state intact until an eligible hook succeeds.
 		if hook == nil || upToDate || held {
-			if err := g.Store.Save(cur); err != nil {
-				return nil, fail(CodeFailed, "clear follow gate: %v", err)
+			if err := saveClearedGate(); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -117,7 +127,6 @@ func (g *Gate) Follow(ctx context.Context, name, tag string) (*FollowResult, err
 		res.Action, res.Hold = FollowHeld, cur.Hold
 		return res, nil
 	}
-	releasedHold := cur.Hold
 	logHoldRelease := func() {
 		if releasedHold != nil {
 			g.logf("%s: %s:%s moved past held %s; releasing the hold", name, svc.Image, tag, short(releasedHold.Digest))
@@ -131,6 +140,11 @@ func (g *Gate) Follow(ctx context.Context, name, tag string) (*FollowResult, err
 	if checksStatus {
 		reason, err := g.followStatus(ctx, ss, digest, releasedHold != nil)
 		if err != nil {
+			if hook != nil && clearGate {
+				if saveErr := saveClearedGate(); saveErr != nil {
+					return nil, saveErr
+				}
+			}
 			return nil, err
 		}
 		if reason != "" {
@@ -146,13 +160,9 @@ func (g *Gate) Follow(ctx context.Context, name, tag string) (*FollowResult, err
 			return nil, fail(CodeFailed, "follow %s: before_deploy failed (rc %d); not deploying %s this tick", name, rc, short(digest))
 		}
 		if clearGate {
-			// The previous path clears stale gate state before deploy, even
-			// if a later deploy precheck fails. Keep the hold until deploy.
-			cur.Hold = releasedHold
-			if err := g.Store.Save(cur); err != nil {
-				return nil, fail(CodeFailed, "clear follow gate: %v", err)
+			if err := saveClearedGate(); err != nil {
+				return nil, err
 			}
-			cur.Hold = nil
 		}
 		logHoldRelease()
 	}

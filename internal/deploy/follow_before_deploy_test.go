@@ -3,12 +3,16 @@ package deploy_test
 import (
 	"bytes"
 	"context"
+	"errors"
+
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
+
 	"testing"
 	"time"
 
@@ -176,5 +180,40 @@ func TestFollowBeforeDeploySkipsIneligibleDigestAndExplicitDeploy(t *testing.T) 
 		if r, err := follow(t, h); err != nil || r.Action != tc.action {
 			t.Fatalf("follow = %+v, %v, want %s", r, err, tc.action)
 		}
+	}
+}
+
+func TestFollowBeforeDeployStatusErrorInvalidatesStaleGate(t *testing.T) {
+	h := newHarness(t)
+	reg := withRegistry(t, h)
+	statusResponse := atomic.Value{}
+	statusResponse.Store(`{"statuses":[]}`)
+	requests := followWithStatuses(t, h, func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, statusResponse.Load().(string))
+	})
+	setBeforeDeploy(h, time.Minute, "/bin/sh", "-c", "exit 0")
+	h.docker.imageInfo[digest(1)] = docker.ImageInfo{Revision: revision1, Source: followSource}
+	reg.push("main", digest(1))
+	checkWaiting(t, h, "status_pending:deploy-ok")
+	initial := h.state()
+	initial.Hold = &state.Hold{Digest: digest(3), Reason: "rolled_back"}
+	if err := h.store.Save(initial); err != nil {
+		t.Fatal(err)
+	}
+
+	reg.push("main", digest(2))
+	h.docker.pullErr = errors.New("pull failed")
+	if _, err := follow(t, h); deploy.ExitCode(err) != 1 {
+		t.Fatalf("follow with failed pull: %v", err)
+	}
+	if got := h.state(); got.Gate != nil || got.Hold == nil || got.Hold.Digest != digest(3) {
+		t.Fatalf("state after pull failure: gate=%+v, hold=%+v", got.Gate, got.Hold)
+	}
+
+	h.docker.pullErr = nil
+	statusResponse.Store(passedStatuses)
+	reg.push("main", digest(1))
+	if r, err := follow(t, h); err != nil || r.Action != deploy.FollowDeployed || requests.Load() != 2 {
+		t.Fatalf("follow after tag moved back = %+v, %v, requests = %d", r, err, requests.Load())
 	}
 }

@@ -95,3 +95,25 @@ func TestCLIFollowBeforeDeployInvalidConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestCLIFollowHookRejectsIncompleteStatusGate(t *testing.T) {
+	for _, status := range []string{
+		"github: ''",
+		"require_status: null",
+		"github: '', require_status: null",
+		"<<: {github: '', require_status: null}",
+	} {
+		t.Run(status, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "services.yaml")
+			cfg := followCLIConfig + "    follow: {before_deploy: {command: [/bin/sh]}, " + status + "}\n"
+			if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// A bad tag forces a local exit if config validation lets the block through.
+			code, out := (cli{t: t, config: path}).run("follow", "web", "--tag", "invalid/tag")
+			if code != 78 || !strings.Contains(out, "follow.github") || !strings.Contains(out, "follow.require_status") {
+				t.Fatalf("want exit 78 for incomplete status gate, got %d: %s", code, out)
+			}
+		})
+	}
+}

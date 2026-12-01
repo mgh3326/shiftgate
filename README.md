@@ -350,6 +350,13 @@ To run a host command before every new digest that `follow` will deploy, set
         timeout: 5m
 ```
 
+The backup unit should use `Type=oneshot` and `RemainAfterExit=no` so
+`systemctl start` waits for the backup and each new deployment runs it again.
+The unit runs under systemd, outside the hook's process group. Set a unit
+startup timeout shorter than the hook timeout and leave time for termination.
+For a 5m hook, for example, use `TimeoutStartSec=4m` and
+`TimeoutStopSec=30s`. See [systemd.service(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html).
+
 The command's first argument must be an absolute executable path. The timeout
 defaults to 5m and accepts 10s–30m. The command runs under the service lock,
 only for `follow` and only once a new digest is eligible for deployment. If

@@ -192,11 +192,13 @@ type Follow struct {
 	RequireStatus []string      `yaml:"require_status"`
 	Recheck       *Duration     `yaml:"recheck"`
 	BeforeDeploy  *BeforeDeploy `yaml:"before_deploy"`
+
+	statusKeysPresent bool
 }
 
 // ChecksStatus reports whether the follow configuration selects a status gate.
 func (f *Follow) ChecksStatus() bool {
-	return f != nil && (f.BeforeDeploy == nil || f.GitHub != "" || f.RequireStatus != nil)
+	return f != nil && (f.BeforeDeploy == nil || f.statusKeysPresent || f.GitHub != "" || f.RequireStatus != nil)
 }
 
 // BeforeDeploy configures a host command run before deploying a followed digest.
@@ -265,7 +267,11 @@ func Load(path string) (*File, error) {
 
 // Parse decodes services.yaml strictly (unknown keys are errors).
 func Parse(b []byte) (*File, error) {
-	if err := validateRecordOverrides(b); err != nil {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(b, &doc); err != nil {
+		return nil, fmt.Errorf("services.yaml: %w", err)
+	}
+	if err := validateRecordOverrides(&doc); err != nil {
 		return nil, fmt.Errorf("services.yaml: %w", err)
 	}
 	var f File
@@ -285,6 +291,9 @@ func Parse(b []byte) (*File, error) {
 		}
 		bin.defaults()
 	}
+	if err := f.readFollowStatusKeys(&doc); err != nil {
+		return nil, fmt.Errorf("services.yaml: %w", err)
+	}
 	f.defaults()
 	if err := f.validate(); err != nil {
 		return nil, fmt.Errorf("services.yaml: %w", err)
@@ -292,11 +301,30 @@ func Parse(b []byte) (*File, error) {
 	return &f, nil
 }
 
-func validateRecordOverrides(b []byte) error {
-	var doc yaml.Node
-	if err := yaml.Unmarshal(b, &doc); err != nil {
+// readFollowStatusKeys distinguishes omitted keys from explicit blank or null
+// values. The typed decode above still enforces the schema, and decoding the
+// key nodes handles YAML aliases and merges with the decoder's normal rules.
+func (f *File) readFollowStatusKeys(doc *yaml.Node) error {
+	var keys struct {
+		Services []struct {
+			Follow struct {
+				GitHub        yaml.Node `yaml:"github"`
+				RequireStatus yaml.Node `yaml:"require_status"`
+			} `yaml:"follow"`
+		} `yaml:"services"`
+	}
+	if err := doc.Decode(&keys); err != nil {
 		return err
 	}
+	for i, service := range keys.Services {
+		if follow := f.Services[i].Follow; follow != nil {
+			follow.statusKeysPresent = !service.Follow.GitHub.IsZero() || !service.Follow.RequireStatus.IsZero()
+		}
+	}
+	return nil
+}
+
+func validateRecordOverrides(doc *yaml.Node) error {
 	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
 		return nil
 	}
