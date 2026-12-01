@@ -16,6 +16,11 @@ on:
   workflow_dispatch:
   # The manual ref path calls this stage (ci.yml workflow_dispatch suite=main).
   workflow_call:
+    inputs:
+      ref:
+        description: Exact commit SHA to test
+        required: false
+        type: string
 
 # Only the verdict job writes commit statuses; candidate code never sees that
 # token (checkouts also keep no credentials).
@@ -23,8 +28,9 @@ permissions:
   contents: read
 
 concurrency:
-  # A newer main head cancels an older run: only the newest head matters.
-  group: main-${{ github.repository }}
+  # A newer run for the same target cancels its predecessor. Default runs share
+  # a group; exact-ref calls stay isolated from one another and from main.
+  group: main-${{ github.repository }}-${{ inputs.ref || 'default' }}
   cancel-in-progress: true
 
 jobs:
@@ -34,11 +40,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.x'
-          cache: true
+          cache: ${{ inputs.ref == '' }}
       - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./...
 
@@ -52,11 +59,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.x'
-          cache: true
+          cache: ${{ inputs.ref == '' }}
       - name: Install HAProxy
         run: |
           sudo apt-get update -qq
@@ -78,11 +86,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.x'
-          cache: true
+          cache: ${{ inputs.ref == '' }}
       - run: go build -trimpath -ldflags='-s -w' -o dist/shiftgate-${{ matrix.goos }}-${{ matrix.goarch }} ./cmd/shiftgate
         env:
           CGO_ENABLED: '0'
@@ -90,7 +99,7 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
 
   ci-ok:
-    name: ci-ok
+    name: post-ci-ok
     permissions:
       contents: read
       statuses: write
@@ -104,7 +113,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          TARGET_SHA: ${{ github.sha }}
+          TARGET_SHA: ${{ inputs.ref || github.sha }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           VET_RESULT: ${{ needs.vet.result }}

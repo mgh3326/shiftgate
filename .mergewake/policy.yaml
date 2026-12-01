@@ -2,6 +2,8 @@ version: 1
 enabled: true
 required_checks:
   - 'GitGuardian Security Checks'
+watch_checks: [ci-ok]
+any_ref_workflow: ci-any-ref.yml
 blocking:
   - paths: ['.mergewake/**']
     reason: Policy changes can authorize irreversible automation before a revert.
@@ -10,7 +12,7 @@ blocking:
       The deploy path. shiftgate flips live traffic, holds and rolls back
       digests, and (with follow) deploys on hosts with no person present; a
       bug here leaves a host serving the wrong colour or nothing.
-  - paths: ['.github/workflows/release.yml', '.github/workflows/deploy.yml']
+  - paths: ['.github/workflows/release.yml', '.github/workflows/deploy.yml', 'scripts/build-release.sh', 'scripts/verify-release.sh']
     reason: >-
       These decide which commit is released and marked deploy-ok, which is
       what hosts will install once shiftgate follows its own releases.
