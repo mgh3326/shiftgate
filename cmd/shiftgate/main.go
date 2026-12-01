@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -81,6 +82,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		fmt.Fprintln(stderr, "shiftgate:", err)
+		if missing, ok := errors.AsType[*config.BinaryStateDirError](err); ok &&
+			cmd == "recover" && len(rest) == 1 && missing.AppliesTo(rest[0]) {
+			return deploy.CodeRecovery
+		}
 		return deploy.CodeConfig
 	}
 	g := &deploy.Gate{

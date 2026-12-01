@@ -13,6 +13,12 @@ import (
 )
 
 func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, error) {
+	if g.Cfg.Binary(name) != nil {
+		info, err := os.Stat(g.Store.Dir)
+		if err != nil || !info.IsDir() {
+			return nil, fail(CodeRecovery, "%s: state_dir must be provisioned for binaries: %s", name, g.Store.Dir)
+		}
+	}
 	r, lock, err := g.beginBinary(name)
 	if err != nil {
 		return nil, err
@@ -34,7 +40,11 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 	if p != nil && !p.RecordHandled {
 		pendingOp = p.OpID
 	}
-	r.retryRecords(ctx, name, pendingOp)
+	// Post-switch unit recovery must leave even queued records untouched.
+	unitInProgress := p != nil && r.bin.Unit != nil && (p.Phase == state.BinaryStarting || p.Phase == state.BinaryVerifying)
+	if !unitInProgress {
+		r.retryRecords(ctx, name, pendingOp, r)
+	}
 	if p == nil && len(r.cur.Kept) == 0 {
 		return r.result("idle", r.cur.InstalledTag, ""), nil
 	}
@@ -43,6 +53,10 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 		return nil, lockErr(err)
 	}
 	defer host.Unlock()
+	r.host = host
+	if unitInProgress && (p.Phase == state.BinaryVerifying || p.SwitchComplete) {
+		return nil, r.unitRecoveryError()
+	}
 	if err := r.openInstallDir(); err != nil {
 		return nil, r.recoveryError("%v", err)
 	}
@@ -54,6 +68,9 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 			r.prune(ctx)
 		}
 		return r.result("idle", r.cur.InstalledTag, ""), nil
+	}
+	if p.Phase == state.BinaryStarting && p.GateExitCode != 0 {
+		return r.finishGateRefusal(p)
 	}
 	for _, work := range []*state.BinaryWork{p.Staged, p.BackupWork} {
 		if work == nil {
@@ -82,7 +99,15 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 		if err != nil {
 			return nil, r.recoveryError("identify installed file: %v", err)
 		}
+		if unitInProgress && sum == p.Candidate.SHA256 &&
+			(p.Previous == nil || sum != p.Previous.SHA256 ||
+				(p.Staged != nil && r.ownedInstallFile(p.InstallPath, &p.Staged.Inode))) {
+			return nil, r.unitRecoveryError()
+		}
 		if (p.Previous == nil && sum == "") || (p.Previous != nil && sum == p.Previous.SHA256) {
+			if unitInProgress {
+				r.retryRecords(ctx, name, pendingOp, r)
+			}
 			return nil, r.finishFailure(ctx, p, "interrupted", "8", "switch", errors.New("switch interrupted"))
 		}
 		if sum != p.Candidate.SHA256 {
@@ -105,6 +130,10 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 	default:
 		return nil, r.recoveryError("unknown phase %q", p.Phase)
 	}
+}
+
+func (r *binaryRun) unitRecoveryError() error {
+	return fail(CodeRecovery, "%s: automatic rollback arrives with hk 7814; restore by hand or wait", r.bin.Name)
 }
 
 func (r *binaryRun) finishFailure(ctx context.Context, p *state.BinaryIntent, reason, step, name string, cause error) error {
@@ -152,7 +181,7 @@ func (r *binaryRun) restore(ctx context.Context, p *state.BinaryIntent, cause er
 			return r.recoveryError("restore failed (%v); save failure: %v", err, saveErr)
 		}
 		if !p.RecordHandled {
-			if saveErr := r.deliverOrKeepRecord(context.WithoutCancel(ctx), r.bin.Name, p.OpID, p.Record); saveErr != nil {
+			if saveErr := r.deliverOrKeepRecord(context.WithoutCancel(ctx), r.bin.Name, p.OpID, p.Record, r); saveErr != nil {
 				return r.recoveryError("restore failed (%v); persist failed record delivery: %v", err, saveErr)
 			}
 			p.RecordHandled = true

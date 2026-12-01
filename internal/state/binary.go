@@ -54,22 +54,28 @@ type BinaryPhase string
 const (
 	BinaryStaging            BinaryPhase = "staging"
 	BinaryStarting           BinaryPhase = "starting"
+	BinaryVerifying          BinaryPhase = "verifying"
 	BinaryFinalizing         BinaryPhase = "finalizing"
 	BinaryRollbackFinalizing BinaryPhase = "rollback_finalizing"
 	BinaryRollingBack        BinaryPhase = "rolling_back"
 )
 
 type BinaryIntent struct {
-	OpID           string          `json:"op_id"`
-	Op             string          `json:"op"`
-	Tag            string          `json:"tag"`
-	Phase          BinaryPhase     `json:"phase"`
-	InstallPath    string          `json:"install_path"`
-	CreatedTarget  bool            `json:"created_target"`
-	Staged         *BinaryWork     `json:"staged,omitempty"`
-	StagedComplete bool            `json:"staged_complete"`
-	BackupWork     *BinaryWork     `json:"backup_work,omitempty"`
-	RestoreFrom    *BinaryInode    `json:"restore_from,omitempty"`
+	OpID           string       `json:"op_id"`
+	Op             string       `json:"op"`
+	Tag            string       `json:"tag"`
+	Phase          BinaryPhase  `json:"phase"`
+	InstallPath    string       `json:"install_path"`
+	CreatedTarget  bool         `json:"created_target"`
+	Staged         *BinaryWork  `json:"staged,omitempty"`
+	StagedComplete bool         `json:"staged_complete"`
+	BackupWork     *BinaryWork  `json:"backup_work,omitempty"`
+	RestoreFrom    *BinaryInode `json:"restore_from,omitempty"`
+	// SwitchComplete also covers an install that already matched the candidate.
+	SwitchComplete bool            `json:"switch_complete,omitempty"`
+	RestartDone    bool            `json:"restart_done,omitempty"`
+	FailedStep     string          `json:"failed_step,omitempty"`
+	GateExitCode   int             `json:"gate_exit_code,omitempty"`
 	RollbackStep   string          `json:"rollback_step"`
 	Record         json.RawMessage `json:"record"`
 	RecordHandled  bool            `json:"record_handled,omitempty"`

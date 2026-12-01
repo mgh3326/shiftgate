@@ -23,11 +23,15 @@ func (g *Gate) recordDir(service string) string {
 
 // deliverOrKeepRecord sends a saved wire payload. A delivery error is
 // recoverable once the same bytes are durable in the retry directory.
-func (g *Gate) deliverOrKeepRecord(ctx context.Context, service, opID string, payload []byte) error {
-	return g.deliverOrKeepRecordAfterError(ctx, service, opID, payload, nil)
+func (g *Gate) deliverOrKeepRecord(ctx context.Context, service, opID string, payload []byte, binary ...*binaryRun) error {
+	var run *binaryRun
+	if len(binary) != 0 {
+		run = binary[0]
+	}
+	return g.deliverOrKeepRecordAfterError(ctx, service, opID, payload, nil, run)
 }
 
-func (g *Gate) deliverOrKeepRecordAfterError(ctx context.Context, service, opID string, payload []byte, deliveryErr error) error {
+func (g *Gate) deliverOrKeepRecordAfterError(ctx context.Context, service, opID string, payload []byte, deliveryErr error, run *binaryRun) error {
 	if len(payload) == 0 || g.recordsDisabled(service) {
 		return nil
 	}
@@ -44,7 +48,7 @@ func (g *Gate) deliverOrKeepRecordAfterError(ctx context.Context, service, opID 
 		return err
 	}
 	if hook := g.Cfg.Record; hook != nil && deliveryErr == nil {
-		if err := runRecordCommand(ctx, hook, payload); err == nil {
+		if err := runRecordHook(ctx, hook, payload, run); err == nil {
 			return removeSyncedFile(path)
 		} else {
 			deliveryErr = err
@@ -63,7 +67,7 @@ func (g *Gate) deliverOrKeepRecordAfterError(ctx context.Context, service, opID 
 	return state.WriteFileAtomic(path, payload, 0o600)
 }
 
-func (g *Gate) retryRecords(ctx context.Context, service, pendingOp string) {
+func (g *Gate) retryRecords(ctx context.Context, service, pendingOp string, run *binaryRun) {
 	if g.Cfg.Record == nil || g.recordsDisabled(service) {
 		return
 	}
@@ -85,7 +89,7 @@ func (g *Gate) retryRecords(ctx context.Context, service, pendingOp string) {
 			continue
 		}
 		path := filepath.Join(dir, entry.Name())
-		if err := g.retryRecord(ctx, path); err != nil {
+		if err := g.retryRecord(ctx, path, run); err != nil {
 			g.logf("%s: retry record %s: %v", service, entry.Name(), err)
 		}
 	}
@@ -235,7 +239,7 @@ func (g *Gate) retryServiceRecords(ctx context.Context, svc *config.Service) {
 	if cur != nil && cur.Pending != nil {
 		pendingOp = cur.Pending.OpID
 	}
-	g.retryRecords(ctx, svc.Name, pendingOp)
+	g.retryRecords(ctx, svc.Name, pendingOp, nil)
 }
 
 func (g *Gate) recordsDisabled(name string) bool {
@@ -248,12 +252,12 @@ func (g *Gate) recordsDisabled(name string) bool {
 	return false
 }
 
-func (g *Gate) retryRecord(ctx context.Context, path string) error {
+func (g *Gate) retryRecord(ctx context.Context, path string, run *binaryRun) error {
 	payload, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
-	if err := runRecordCommand(ctx, g.Cfg.Record, payload); err != nil {
+	if err := runRecordHook(ctx, g.Cfg.Record, payload, run); err != nil {
 		return fmt.Errorf("record command failed: %w", err)
 	}
 	return os.Remove(path)

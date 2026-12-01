@@ -3,6 +3,7 @@ package config
 import (
 	"crypto/sha256"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -13,20 +14,42 @@ import (
 )
 
 type Binary struct {
-	Name          string        `yaml:"name"`
-	Record        RecordSetting `yaml:"record"`
-	GitHub        string        `yaml:"github"`
-	Asset         string        `yaml:"asset"`
-	RequireStatus []string      `yaml:"require_status"`
-	Recheck       *Duration     `yaml:"recheck"`
-	Version       []string      `yaml:"version"`
-	Layout        BinaryLayout  `yaml:"layout"`
-	Keep          *int          `yaml:"keep"`
-	Timeout       *Duration     `yaml:"timeout"`
+	Name          string              `yaml:"name"`
+	Record        RecordSetting       `yaml:"record"`
+	GitHub        string              `yaml:"github"`
+	Asset         string              `yaml:"asset"`
+	RequireStatus []string            `yaml:"require_status"`
+	Recheck       *Duration           `yaml:"recheck"`
+	Version       []string            `yaml:"version"`
+	Layout        BinaryLayout        `yaml:"layout"`
+	Keep          *int                `yaml:"keep"`
+	Timeout       *Duration           `yaml:"timeout"`
+	Unit          *BinaryUnit         `yaml:"unit"`
+	Restart       []string            `yaml:"restart"`
+	Hooks         BinaryHooks         `yaml:"hooks"`
+	HealthWindow  *BinaryHealthWindow `yaml:"health_window"`
 }
 
 type BinaryLayout struct {
 	File string `yaml:"file"`
+}
+
+type BinaryUnit struct {
+	Name  string `yaml:"name"`
+	Scope string `yaml:"scope"`
+}
+
+type BinaryHooks struct {
+	Preflight  [][]string `yaml:"preflight"`
+	Gate       []string   `yaml:"gate"`
+	Ready      []string   `yaml:"ready"`
+	Health     []string   `yaml:"health"`
+	AfterReady []string   `yaml:"after_ready"`
+}
+
+type BinaryHealthWindow struct {
+	Duration Duration `yaml:"duration"`
+	Interval Duration `yaml:"interval"`
 }
 
 var (
@@ -48,6 +71,33 @@ func (f *File) Binary(name string) *Binary {
 	return nil
 }
 
+// BinaryStateDirError identifies an otherwise valid binary configuration
+// whose state directory is unavailable.
+type BinaryStateDirError struct {
+	binaries []*Binary
+	err      error
+}
+
+func (e *BinaryStateDirError) Error() string { return e.err.Error() }
+
+func (e *BinaryStateDirError) AppliesTo(name string) bool {
+	return slices.ContainsFunc(e.binaries, func(b *Binary) bool { return b.Name == name })
+}
+
+func (f *File) checkBinaryStateDir() error {
+	if len(f.Binaries) == 0 || !filepath.IsAbs(f.StateDir) {
+		return nil
+	}
+	info, err := os.Stat(f.StateDir)
+	if err != nil {
+		return &BinaryStateDirError{f.Binaries, fmt.Errorf("state_dir must be provisioned for binaries: %w", err)}
+	}
+	if !info.IsDir() {
+		return &BinaryStateDirError{f.Binaries, fmt.Errorf("state_dir must be a directory for binaries: %s", f.StateDir)}
+	}
+	return nil
+}
+
 // UnmarshalYAML checks keys before decoding so unsupported settings are
 // refused even when their values are empty or have a different type.
 func (b *Binary) UnmarshalYAML(n *yaml.Node) error {
@@ -65,7 +115,7 @@ func (b *Binary) UnmarshalYAML(n *yaml.Node) error {
 
 func validateBinaryKey(name string, value *yaml.Node) error {
 	switch name {
-	case "name", "record", "github", "asset", "require_status", "recheck", "version", "keep", "timeout":
+	case "name", "record", "github", "asset", "require_status", "recheck", "version", "keep", "timeout", "restart":
 		return nil
 	case "<<":
 		var fields map[string]yaml.Node
@@ -97,11 +147,36 @@ func validateBinaryKey(name string, value *yaml.Node) error {
 			}
 		}
 		return nil
-	case "unit", "restart", "stop", "start", "hooks", "health_window":
+	case "unit":
+		return binaryMapping(value, "unit", "", "name", "scope")
+	case "hooks":
+		return binaryMapping(value, "hooks", "before_start", "preflight", "gate", "ready", "health", "after_ready")
+	case "health_window":
+		return binaryMapping(value, "health_window", "", "duration", "interval")
+	case "stop", "start":
 		return fmt.Errorf("line %d: %s is not supported yet", value.Line, name)
 	default:
 		return fmt.Errorf("line %d: unknown binary key %q", value.Line, name)
 	}
+}
+
+func binaryMapping(n *yaml.Node, section, unsupported string, allowed ...string) error {
+	for n.Kind == yaml.AliasNode {
+		n = n.Alias
+	}
+	if n.Kind != yaml.MappingNode {
+		return nil // The typed decoder checks the value shape.
+	}
+	for i := 0; i < len(n.Content); i += 2 {
+		key := n.Content[i]
+		if unsupported != "" && key.Value == unsupported {
+			return fmt.Errorf("line %d: %s.%s is not supported yet", key.Line, section, key.Value)
+		}
+		if !slices.Contains(allowed, key.Value) {
+			return fmt.Errorf("line %d: unknown binary %s key %q", key.Line, section, key.Value)
+		}
+	}
+	return nil
 }
 
 func (b *Binary) defaults() {
@@ -147,11 +222,77 @@ func (b *Binary) validate(bad func(string, ...any)) {
 	if !slices.ContainsFunc(b.Version, func(a string) bool { return strings.Contains(a, "{candidate}") }) {
 		bad("%s: version must contain {candidate}", where)
 	}
+	for _, token := range []string{"{pid}", "{unit}"} {
+		if slices.ContainsFunc(b.Version, func(arg string) bool { return strings.Contains(arg, token) }) {
+			bad("%s: placeholder %s is not valid for version", where, token)
+		}
+	}
+	b.validateLifecycle(where, bad)
 	if b.Recheck.D() < time.Minute || b.Recheck.D() > time.Hour {
 		bad("%s: recheck must be between 1m and 1h", where)
 	}
 	if b.Timeout.D() <= 0 || *b.Keep < 0 {
 		bad("%s: timeout must be positive and keep must not be negative", where)
+	}
+}
+
+var binaryPlaceholderRE = regexp.MustCompile(`\{[a-zA-Z_][a-zA-Z_0-9]*\}`)
+
+func (b *Binary) validateLifecycle(where string, bad func(string, ...any)) {
+	if u := b.Unit; u != nil {
+		if u.Name == "" || strings.HasPrefix(u.Name, "-") || strings.ContainsAny(u.Name, " \t\r\n/\x00") {
+			bad("%s: unit.name must name a systemd unit", where)
+		}
+		if b.Restart == nil {
+			bad("%s: unit requires restart", where)
+		}
+		if u.Scope != "user" && u.Scope != "system" {
+			bad("%s: unit.scope must be user or system", where)
+		}
+	} else if b.Restart != nil || b.Hooks.Ready != nil || b.Hooks.Health != nil || b.Hooks.AfterReady != nil {
+		bad("%s: restart, hooks.ready, hooks.health and hooks.after_ready require unit", where)
+	}
+	if b.Hooks.Health != nil && b.HealthWindow == nil {
+		bad("%s: health requires health_window", where)
+	}
+	if w := b.HealthWindow; w != nil {
+		if w.Duration.D() <= 0 || w.Interval.D() <= 0 {
+			bad("%s: health_window.duration and interval must be positive", where)
+		}
+	}
+	check := func(name string, argv []string, extra string) {
+		absolute := strings.NewReplacer("{candidate}", "/candidate", "{path}", "/installed")
+		if len(argv) == 0 || !filepath.IsAbs(absolute.Replace(argv[0])) {
+			bad("%s: %s must start with an absolute path", where, name)
+		}
+		for _, arg := range argv {
+			for _, token := range binaryPlaceholderRE.FindAllString(arg, -1) {
+				switch token {
+				case "{candidate}", "{path}", "{tag}", "{previous_tag}", "{sha8}", "{sha12}", "{op_id}", "{phase}":
+				default:
+					if token != extra {
+						bad("%s: placeholder %s is not valid for %s", where, token, name)
+					}
+				}
+			}
+		}
+	}
+	for i, argv := range b.Hooks.Preflight {
+		check(fmt.Sprintf("hooks.preflight[%d]", i), argv, "")
+	}
+	for _, cmd := range []struct {
+		name, extra string
+		argv        []string
+	}{
+		{"restart", "", b.Restart},
+		{"hooks.gate", "", b.Hooks.Gate},
+		{"hooks.ready", "{unit}", b.Hooks.Ready},
+		{"hooks.after_ready", "", b.Hooks.AfterReady},
+		{"hooks.health", "{pid}", b.Hooks.Health},
+	} {
+		if cmd.argv != nil {
+			check(cmd.name, cmd.argv, cmd.extra)
+		}
 	}
 }
 

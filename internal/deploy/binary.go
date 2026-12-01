@@ -26,20 +26,23 @@ type BinaryResult struct {
 type binaryCheckpoint string
 
 const (
-	checkpointStaging        binaryCheckpoint = "staging"
-	checkpointStarting       binaryCheckpoint = "starting"
-	checkpointSwitched       binaryCheckpoint = "switched"
-	checkpointFinalizing     binaryCheckpoint = "finalizing"
-	checkpointStageCreated   binaryCheckpoint = "stage_created"
-	checkpointRestoreRenamed binaryCheckpoint = "restore_renamed"
+	checkpointStaging         binaryCheckpoint = "staging"
+	checkpointStarting        binaryCheckpoint = "starting"
+	checkpointSwitched        binaryCheckpoint = "switched"
+	checkpointRestartReturned binaryCheckpoint = "restart_returned"
+	checkpointRestartSaved    binaryCheckpoint = "restart_saved"
+	checkpointFinalizing      binaryCheckpoint = "finalizing"
+	checkpointStageCreated    binaryCheckpoint = "stage_created"
+	checkpointRestoreRenamed  binaryCheckpoint = "restore_renamed"
 )
 
 type binaryRun struct {
 	*Gate
-	bin  *config.Binary
-	cur  *state.BinaryState
-	path string
-	root installDirectory
+	bin        *config.Binary
+	cur        *state.BinaryState
+	path       string
+	root       installDirectory
+	lock, host *state.Lock
 }
 
 func (g *Gate) beginBinary(name string) (*binaryRun, *state.Lock, error) {
@@ -58,7 +61,7 @@ func (g *Gate) beginBinary(name string) (*binaryRun, *state.Lock, error) {
 		_ = lock.Unlock()
 		return nil, nil, fail(CodeFailed, "%v", err)
 	}
-	return &binaryRun{Gate: g, bin: bin, cur: cur, path: bin.Layout.File}, lock, nil
+	return &binaryRun{Gate: g, bin: bin, cur: cur, path: bin.Layout.File, lock: lock}, lock, nil
 }
 
 func (r *binaryRun) save() error { return r.Store.SaveBinary(r.bin.Name, r.cur) }
@@ -91,20 +94,7 @@ func (r *binaryRun) adopt(ctx context.Context) error {
 }
 
 func (r *binaryRun) version(ctx context.Context, candidate state.BinaryRelease, opID, phase, previousTag string) (string, error) {
-	var commit string
-	if candidate.Commit != nil {
-		commit = *candidate.Commit
-	}
-	replacer := strings.NewReplacer(
-		"{candidate}", candidate.Path, "{path}", r.path,
-		"{tag}", candidate.Tag, "{previous_tag}", previousTag,
-		"{sha8}", commit[:min(8, len(commit))], "{sha12}", commit[:min(12, len(commit))],
-		"{op_id}", opID, "{phase}", phase,
-	)
-	argv := make([]string, len(r.bin.Version))
-	for i, arg := range r.bin.Version {
-		argv[i] = replacer.Replace(arg)
-	}
+	argv := r.binaryArgv(r.bin.Version, candidate, opID, phase, previousTag)
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.WaitDelay = time.Second
 	var out versionOutput
@@ -127,6 +117,24 @@ func (r *binaryRun) version(ctx context.Context, candidate state.BinaryRelease, 
 		tag = line
 	}
 	return tag, nil
+}
+
+func (r *binaryRun) binaryArgv(template []string, candidate state.BinaryRelease, opID, phase, previousTag string, extra ...string) []string {
+	var commit string
+	if candidate.Commit != nil {
+		commit = *candidate.Commit
+	}
+	replacer := strings.NewReplacer(append([]string{
+		"{candidate}", candidate.Path, "{path}", r.path,
+		"{tag}", candidate.Tag, "{previous_tag}", previousTag,
+		"{sha8}", commit[:min(8, len(commit))], "{sha12}", commit[:min(12, len(commit))],
+		"{op_id}", opID, "{phase}", phase,
+	}, extra...)...)
+	argv := make([]string, len(template))
+	for i, arg := range template {
+		argv[i] = replacer.Replace(arg)
+	}
+	return argv
 }
 
 type versionOutput struct {
@@ -166,19 +174,23 @@ func (g *Gate) runBinary(ctx context.Context, name, op, tag string) (*BinaryResu
 	if p := r.cur.Pending; p != nil {
 		return nil, r.recoveryError("unfinished %s (op %s, phase %s)", p.Op, p.OpID, p.Phase)
 	}
-	g.retryRecords(ctx, name, "")
+	r.retryRecords(ctx, name, "", r)
 	if hold := r.cur.ManualHold; op == "follow" && hold != nil {
 		return r.result(FollowHeld, "", "manual: "+hold.Reason), nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.bin.Timeout.D())
 	defer cancel()
-	if op == "follow" && r.cur.InstalledTag != "" {
+	if (op == "follow" || r.bin.Unit != nil) && r.cur.InstalledTag != "" {
 		if err := verifyInstalledBinary(r.path, r.cur.InstalledSHA256); err != nil {
 			return nil, fail(CodeFailed, "%s: drift: %v", name, err)
 		}
 	}
 	if err := r.adopt(ctx); err != nil {
 		return nil, err
+	}
+
+	if r.bin.Unit != nil && r.cur.InstalledTag == "" {
+		return nil, fail(CodeFailed, "%s: unit requires an installed previous build", name)
 	}
 
 	var candidate state.BinaryRelease
@@ -235,6 +247,16 @@ func (g *Gate) runBinary(ctx context.Context, name, op, tag string) (*BinaryResu
 		return nil, lockErr(err)
 	}
 	defer host.Unlock()
+	r.host = host
+	for _, argv := range r.bin.Hooks.Preflight {
+		if rc := r.hook(ctx, p, "forward", "preflight", argv, 0); rc != 0 {
+			return nil, r.finishFailure(ctx, p, "preflight_failed", "5", "preflight", fmt.Errorf("preflight rc %d", rc))
+		}
+	}
+	if rc := r.hook(ctx, p, "forward", "gate", r.bin.Hooks.Gate, 0); rc != 0 {
+		r.removeDownload(p)
+		return r.gateResult(p, rc)
+	}
 	return r.install(ctx, p)
 }
 
@@ -284,13 +306,21 @@ func (r *binaryRun) install(ctx context.Context, p *state.BinaryIntent) (*Binary
 		return nil, r.finishFailure(ctx, p, "start_failed", "8", "switch", err)
 	}
 	switched, err := r.activate(ctx, f, p.Candidate.SHA256, p)
+	var refusal binaryGateRefusal
+	if errors.As(err, &refusal) {
+		p.GateExitCode = int(refusal)
+		if err := r.saveIntent(p); err != nil {
+			return nil, err
+		}
+		return r.finishGateRefusal(p)
+	}
 	if err != nil && !switched {
 		return nil, r.finishFailure(ctx, p, "start_failed", "8", "switch", err)
 	}
 	if switched {
 		r.checkpoint(checkpointSwitched)
 	}
-	if err == nil {
+	if err == nil && r.bin.Unit == nil {
 		if err := r.checkInstallDir(); err != nil {
 			return nil, r.recoveryError("%v", err)
 		}
@@ -300,10 +330,21 @@ func (r *binaryRun) install(ctx context.Context, p *state.BinaryIntent) (*Binary
 		if !switched {
 			return nil, r.finishFailure(ctx, p, "start_failed", "8", "version", err)
 		}
+		if r.bin.Unit != nil {
+			return nil, r.failUnitStep(ctx, p, "start_failed", "8", "switch", err)
+		}
 		return nil, r.restore(ctx, p, err)
 	}
 	if err := r.syncInstallDir(); err != nil {
+		if r.bin.Unit != nil {
+			return nil, r.failUnitStep(ctx, p, "start_failed", "8", "switch", err)
+		}
 		return nil, r.recoveryError("sync install directory: %v", err)
+	}
+	if r.bin.Unit != nil {
+		if err := r.startAndVerify(ctx, p); err != nil {
+			return nil, err
+		}
 	}
 	r.rememberBackup(p)
 	if p.Previous != nil && p.Op == "rollback" {
@@ -538,7 +579,7 @@ func (r *binaryRun) finish(ctx context.Context, p *state.BinaryIntent) error {
 	}
 	r.removeDownload(p)
 	if !p.RecordHandled {
-		if err := r.deliverOrKeepRecord(context.WithoutCancel(ctx), r.bin.Name, p.OpID, p.Record); err != nil {
+		if err := r.deliverOrKeepRecord(context.WithoutCancel(ctx), r.bin.Name, p.OpID, p.Record, r); err != nil {
 			return r.recoveryError("persist failed record delivery: %v", err)
 		}
 	}
