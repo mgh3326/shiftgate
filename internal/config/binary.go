@@ -470,6 +470,11 @@ func binaryPathReserved(path string, layout BinaryLayout) bool {
 	return binarySidecarOf(path, layout.Path())
 }
 
+// ReservesFilePath reports whether a file layout owns the path or its name.
+func (l BinaryLayout) ReservesFilePath(path string) bool {
+	return l.Symlink == nil && l.File != "" && (path == l.File || binarySidecarOf(path, l.File))
+}
+
 func binarySidecarOf(path, installed string) bool {
 	if suffix, ok := strings.CutPrefix(path, installed+".prev-"); ok && keptSuffixRE.MatchString(suffix) {
 		return true

@@ -29,6 +29,9 @@ func readBinaryLink(dir installDirectory, path string) (string, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		return "", nil
 	}
+	if errors.Is(err, unix.EINVAL) {
+		return "", fmt.Errorf("%w: %s is not a symbolic link", errForeignBinaryFile, path)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -37,7 +40,7 @@ func readBinaryLink(dir installDirectory, path string) (string, error) {
 	}
 	target = strings.TrimPrefix(target, "./")
 	if !config.ValidBinaryBasename(target) || target == filepath.Base(path) {
-		return "", fmt.Errorf("link %s must point to a file in its install directory", path)
+		return "", fmt.Errorf("%w: link %s must point to a file in its install directory", errForeignBinaryFile, path)
 	}
 	return target, nil
 }
@@ -89,7 +92,25 @@ func (f binaryFiles) matchesExecutable(ctx context.Context, path, sum string) (b
 	return contextMatches(ctx, file, f.label)
 }
 
+func (r *binaryRun) verifyRollbackTarget(ctx context.Context, previous *state.BinaryRelease) error {
+	files, err := r.openRollbackFiles(ctx, previous.Path)
+	if err != nil {
+		return err
+	}
+	ok, err := files.matchesExecutable(ctx, files.path, previous.SHA256)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("previous target %s failed checksum, executable mode or context verification", files.path)
+	}
+	return nil
+}
+
 func (r *binaryRun) stageSymlink(ctx context.Context, f binaryFiles, p *state.BinaryIntent) error {
+	if r.reservedByFileLayout(f.path) {
+		return fmt.Errorf("%w: %s is reserved for a file layout", errForeignBinaryFile, f.path)
+	}
 	target, err := r.linkTarget()
 	if err != nil {
 		return err
@@ -97,16 +118,8 @@ func (r *binaryRun) stageSymlink(ctx context.Context, f binaryFiles, p *state.Bi
 	if p.Previous != nil && r.targetPath(target) == p.Previous.Path {
 		// Check the same label and bytes rollback will require before
 		// replacing the currently working link.
-		previous, err := r.openRollbackFiles(ctx, p.Previous.Path)
-		if err != nil {
+		if err := r.verifyRollbackTarget(ctx, p.Previous); err != nil {
 			return err
-		}
-		ok, err := previous.matchesExecutable(ctx, previous.path, p.Previous.SHA256)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return fmt.Errorf("previous target %s failed checksum, executable mode or context verification", previous.path)
 		}
 		inode, regular, err := r.root.Inode(target)
 		if err != nil {
@@ -194,6 +207,11 @@ func (r *binaryRun) switchLink(ctx context.Context, f binaryFiles, p *state.Bina
 	if err != nil {
 		return false, err
 	}
+	if p.Phase == state.BinaryStarting && p.Previous != nil {
+		if err := r.verifyRollbackTarget(ctx, p.Previous); err != nil {
+			return false, err
+		}
+	}
 	if current == want {
 		return false, r.syncInstallDir()
 	}
@@ -237,7 +255,7 @@ func (r *binaryRun) switchLink(ctx context.Context, f binaryFiles, p *state.Bina
 
 func (r *binaryRun) checkSwitchLink(expected, want string) (string, error) {
 	current, err := r.linkTarget()
-	if errors.Is(err, unix.EINVAL) || (err == nil && current != expected && current != want) {
+	if err == nil && current != expected && current != want {
 		return "", fmt.Errorf("%w: stable entry changed: %s", errForeignBinaryFile, r.path)
 	}
 	return current, err
@@ -308,14 +326,26 @@ func (r *binaryRun) cleanSymlinkTarget(p *state.BinaryIntent) error {
 	if !p.CreatedTarget || p.Staged == nil || !r.ownedInstallFile(r.targetPath(p.Target), &p.Staged.Inode) {
 		return nil
 	}
-	current, err := r.linkTarget()
-	if err != nil && !errors.Is(err, unix.EINVAL) {
-		return err
-	}
-	if current == p.Target {
+	// A foreign link can still resolve to the staged inode through an
+	// alias. Compare inode identity without opening the referenced file.
+	current, err := r.root.ReferencedInode(filepath.Base(r.path))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		r.logf("%s: keep %s: cannot identify stable entry: %v", r.bin.Name, p.Target, err)
 		return nil
 	}
-	return r.removeOwnedWork(&state.BinaryWork{Path: r.targetPath(p.Target), Inode: p.Staged.Inode})
+	if current == p.Staged.Inode {
+		return nil
+	}
+	protected, err := r.protectedSymlinkTargets()
+	if err != nil {
+		r.logf("%s: keep %s: %v", r.bin.Name, p.Target, err)
+		return nil
+	}
+	path := r.targetPath(p.Target)
+	if protected[p.Target] || r.reservedByFileLayout(path) {
+		return nil
+	}
+	return r.removeOwnedWork(&state.BinaryWork{Path: path, Inode: p.Staged.Inode})
 }
 
 func (r *binaryRun) restoreLink(ctx context.Context, p *state.BinaryIntent) error {
@@ -363,7 +393,7 @@ func (r *binaryRun) pruneSymlink() {
 		r.logf("%s: list versioned binaries: %v", r.bin.Name, err)
 		return
 	}
-	protected, err := r.protectedSymlinkTargets(current)
+	protected, err := r.protectedSymlinkTargets()
 	if err != nil {
 		r.logf("%s: skip prune: %v", r.bin.Name, err)
 		return
@@ -376,7 +406,8 @@ func (r *binaryRun) pruneSymlink() {
 	files := binaryFiles{path: r.path, dir: r.root}
 	for _, entry := range entries {
 		name := entry.Name()
-		if protected[name] || !entry.Type().IsRegular() || !matchesName(name) {
+		if name == current || protected[name] || !entry.Type().IsRegular() || !matchesName(name) ||
+			r.reservedByFileLayout(r.targetPath(name)) {
 			continue
 		}
 		file, err := files.open(r.targetPath(name))
@@ -423,9 +454,18 @@ func (r *binaryRun) pruneSymlink() {
 	}
 }
 
-// Prune runs under the host lock shared by binaries in this state directory.
-func (r *binaryRun) protectedSymlinkTargets(current string) (map[string]bool, error) {
-	protected := map[string]bool{current: true}
+func (r *binaryRun) reservedByFileLayout(path string) bool {
+	for _, other := range r.Cfg.Binaries {
+		if other.Layout.ReservesFilePath(path) {
+			return true
+		}
+	}
+	return false
+}
+
+// Cleanup and prune run under the host lock shared by these binaries.
+func (r *binaryRun) protectedSymlinkTargets() (map[string]bool, error) {
+	protected := make(map[string]bool)
 	dir := filepath.Dir(r.path)
 	add := func(release *state.BinaryRelease) {
 		if release != nil && filepath.Dir(release.Path) == dir {

@@ -446,3 +446,98 @@ func TestBinarySymlinkRefusesNonExecutableRollback(t *testing.T) {
 	}
 	assertLinkTarget(t, f.path, newLinkTarget)
 }
+
+func (f *releaseFixture) finalSymlinkGate(body string, args ...string) {
+	dir := filepath.Dir(f.path)
+	hook := filepath.Join(dir, "final-gate")
+	f.write(hook, "#!/bin/sh\nset -e\nif [ ! -e \"$1\" ]; then touch \"$1\"; exit 0; fi\nshift\n"+body+"\n", 0o700)
+	f.gate.Cfg.Binary("tool").Hooks.Gate = append([]string{hook, filepath.Join(dir, "gate-seen")}, args...)
+}
+
+func TestBinarySymlinkRechecksPreviousAfterFinalGate(t *testing.T) {
+	f := newSymlinkFixture(t)
+	f.unit().Hooks.Ready = []string{"/usr/bin/false"}
+	previous := filepath.Join(filepath.Dir(f.path), oldLinkTarget)
+	f.finalSymlinkGate(`chmod 0644 "$1"`, previous)
+	f.follow(CodeFailed, "", "")
+	assertLinkTarget(t, f.path, oldLinkTarget)
+	if info, err := os.Stat(previous); err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("final gate did not remove the previous target's execute bits: %v, %v", info, err)
+	}
+	if f.state().Pending != nil {
+		t.Fatal("refusal before switch left an open intent")
+	}
+}
+
+func TestBinarySymlinkPreservesForeignLinkChangedByGate(t *testing.T) {
+	f := newSymlinkFixture(t)
+	outside := filepath.Join(t.TempDir(), "outside")
+	f.write(outside, "foreign", 0o700)
+	f.finalSymlinkGate("rm \"$1\"\nln -s \"$2\" \"$1\"", "{path}", outside)
+	f.follow(CodeFailed, "", "")
+	assertLinkTarget(t, f.path, outside)
+	if _, err := os.Stat(filepath.Join(filepath.Dir(f.path), newLinkTarget)); !os.IsNotExist(err) {
+		t.Fatalf("owned stage was not removed: %v", err)
+	}
+	if s := f.state(); s.Pending != nil || s.Hold != nil {
+		t.Fatalf("foreign link left a pending intent or hold: %+v", s)
+	}
+}
+
+func TestBinarySymlinkRecoveryKeepsStageReusedByPeer(t *testing.T) {
+	f := newSymlinkFixture(t)
+	other := *f.gate.Cfg.Binary("tool")
+	other.Name = "other"
+	layout := *other.Layout.Symlink
+	layout.Link = "panewire-other"
+	other.Layout.Symlink = &layout
+	f.gate.Cfg.Binaries = append(f.gate.Cfg.Binaries, &other)
+	if err := os.Symlink(oldLinkTarget, other.Layout.Path()); err != nil {
+		t.Fatal(err)
+	}
+	crashBinaryAt(t, f, checkpointStarting)
+	if result, err := f.gate.FollowBinary(t.Context(), other.Name); err != nil || result.Action != FollowDeployed {
+		t.Fatalf("peer follow: %+v, %v", result, err)
+	}
+	if _, err := f.gate.RecoverBinary(t.Context(), "tool"); ExitCode(err) != CodeFailed {
+		t.Fatalf("recover: %v", err)
+	}
+	assertLinkTarget(t, f.path, oldLinkTarget)
+	assertLinkTarget(t, other.Layout.Path(), newLinkTarget)
+	if f.read(other.Layout.Path()) != f.assets[f.latest] || f.state().Pending != nil {
+		t.Fatal("recovery lost the peer target or left its own intent open")
+	}
+}
+
+func TestBinarySymlinkPruneProtectsFileLayoutBackup(t *testing.T) {
+	f := newSymlinkFixture(t)
+	tool := f.gate.Cfg.Binary("tool")
+	*tool.Keep = 0
+	fileBin := *tool
+	fileBin.Name = "worker"
+	fileBin.Layout = config.BinaryLayout{File: filepath.Join(filepath.Dir(f.path), "worker")}
+	f.gate.Cfg.Binaries = append(f.gate.Cfg.Binaries, &fileBin)
+	f.write(fileBin.Layout.File, f.assets["v1.0.0"], 0o700)
+	keep := 1
+	fileBin.Keep = &keep
+	if result, err := f.gate.FollowBinary(t.Context(), fileBin.Name); err != nil || result.Action != FollowDeployed {
+		t.Fatalf("file follow: %+v, %v", result, err)
+	}
+	backup := keptBinaryPath(fileBin.Layout.File, "v1.0.0", testSum(f.assets["v1.0.0"]))
+	f.follow(0, FollowDeployed, "")
+	// A template change after the intent is clear must preserve file
+	// sidecars when successful-operation pruning is replayed.
+	tool.Layout.Symlink.Name = "worker.prev-{tag}-{sha8}"
+	if result, err := f.gate.RecoverBinary(t.Context(), "tool"); err != nil || result.Action != "idle" {
+		t.Fatalf("prune replay: %+v, %v", result, err)
+	}
+	if f.read(backup) != f.assets["v1.0.0"] {
+		t.Fatal("symlink pruning lost file layout's backup")
+	}
+	if _, err := f.gate.RollbackBinary(t.Context(), fileBin.Name); err != nil {
+		t.Fatal(err)
+	}
+	if f.read(fileBin.Layout.File) != f.assets["v1.0.0"] {
+		t.Fatal("file rollback did not restore the previous build")
+	}
+}
