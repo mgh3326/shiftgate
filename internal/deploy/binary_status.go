@@ -22,11 +22,12 @@ type BinaryStatus struct {
 }
 
 type BinaryPendingStatus struct {
-	OpID         string            `json:"op_id"`
-	Op           string            `json:"op"`
-	Tag          string            `json:"tag"`
-	Phase        state.BinaryPhase `json:"phase"`
-	RollbackStep string            `json:"rollback_step,omitempty"`
+	OpID               string            `json:"op_id"`
+	Op                 string            `json:"op"`
+	Tag                string            `json:"tag"`
+	Phase              state.BinaryPhase `json:"phase"`
+	RollbackStep       string            `json:"rollback_step,omitempty"`
+	RollbackFailedStep string            `json:"rollback_failed_step,omitempty"`
 }
 
 func (g *Gate) BinaryStatus(name string) BinaryStatus {
@@ -42,7 +43,10 @@ func (g *Gate) BinaryStatus(name string) BinaryStatus {
 	result.Hold, result.ManualHold, result.Gate, result.LastOp = cur.Hold, cur.ManualHold, cur.Gate, cur.LastOp
 	result.Previous = cur.Previous()
 	if p := cur.Pending; p != nil {
-		result.Pending = &BinaryPendingStatus{OpID: p.OpID, Op: p.Op, Tag: p.Tag, Phase: p.Phase, RollbackStep: p.RollbackStep}
+		result.Pending = &BinaryPendingStatus{
+			OpID: p.OpID, Op: p.Op, Tag: p.Tag, Phase: p.Phase,
+			RollbackStep: p.RollbackStep, RollbackFailedStep: p.RollbackFailedStep,
+		}
 	}
 	return result
 }

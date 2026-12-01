@@ -284,6 +284,13 @@ func (r *binaryRun) rollbackUnitAfter(ctx context.Context, p *state.BinaryIntent
 }
 
 func (r *binaryRun) resumeUnitRollback(ctx context.Context, p *state.BinaryIntent) error {
+	// Recovery can replace Record at the next failure or at finalization.
+	// First ensure a previously saved failure survives either transition.
+	if len(p.Record) != 0 {
+		if err := r.deliverUnitRollbackRecord(ctx, p); err != nil {
+			return r.recoveryError("persist previous rollback failure record: %v", err)
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.bin.Timeout.D())
 	defer cancel()
 
@@ -381,16 +388,21 @@ func (r *binaryRun) failUnitRollback(ctx context.Context, p *state.BinaryIntent,
 	if err := r.prepareRecord(p, "failure", failed, failed, step); err != nil {
 		return r.recoveryError("%s failed (%v); save failure: %v", failed, cause, err)
 	}
-	if !p.RecordHandled {
-		if err := r.deliverOrKeepRecord(context.WithoutCancel(ctx), r.bin.Name, p.OpID, p.Record, r); err != nil {
-			return r.recoveryError("%s failed (%v); persist failed record delivery: %v", failed, cause, err)
-		}
-		p.RecordHandled = true
-		if err := r.saveIntent(p); err != nil {
-			return err
-		}
+	if err := r.deliverUnitRollbackRecord(ctx, p); err != nil {
+		return r.recoveryError("%s failed (%v); persist failed record delivery: %v", failed, cause, err)
 	}
 	return r.recoveryError("%s (%s): %v", failed, step, cause)
+}
+
+func (r *binaryRun) deliverUnitRollbackRecord(ctx context.Context, p *state.BinaryIntent) error {
+	if p.RecordHandled {
+		return nil
+	}
+	if err := r.deliverOrKeepRecord(context.WithoutCancel(ctx), r.bin.Name, p.OpID, p.Record, r); err != nil {
+		return err
+	}
+	p.RecordHandled = true
+	return r.saveIntent(p)
 }
 
 func (r *binaryRun) finishUnitRollback(ctx context.Context, p *state.BinaryIntent) error {

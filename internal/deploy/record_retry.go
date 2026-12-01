@@ -85,11 +85,18 @@ func (g *Gate) retryRecords(ctx context.Context, service, pendingOp string, run 
 		return
 	}
 	for _, entry := range entries {
-		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") || isPendingRecord(entry.Name(), pendingOp) {
+		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
 		}
+		var pending *state.BinaryIntent
+		if isPendingRecord(entry.Name(), pendingOp) {
+			pending = run.cur.Pending
+			if pending == nil || run.bin.Unit == nil || pending.Phase != state.BinaryRollingBack {
+				continue
+			}
+		}
 		path := filepath.Join(dir, entry.Name())
-		if err := g.retryRecord(ctx, path, run); err != nil {
+		if err := g.retryRecord(ctx, path, run, pending); err != nil {
 			g.logf("%s: retry record %s: %v", service, entry.Name(), err)
 		}
 	}
@@ -252,10 +259,20 @@ func (g *Gate) recordsDisabled(name string) bool {
 	return false
 }
 
-func (g *Gate) retryRecord(ctx context.Context, path string, run *binaryRun) error {
+func (g *Gate) retryRecord(ctx context.Context, path string, run *binaryRun, pending *state.BinaryIntent) error {
 	payload, err := os.ReadFile(path)
 	if err != nil {
 		return err
+	}
+	if pending != nil {
+		// The intent may own two payloads for the same op. Other records
+		// for that op are independently eligible for delivery.
+		if !pending.RecordHandled && bytes.Equal(payload, pending.Record) {
+			return nil
+		}
+		if saved := pending.ForwardRecord; saved != nil && !saved.Handled && bytes.Equal(payload, saved.Payload) {
+			return nil
+		}
 	}
 	if err := runRecordHook(ctx, g.Cfg.Record, payload, run); err != nil {
 		return fmt.Errorf("record command failed: %w", err)

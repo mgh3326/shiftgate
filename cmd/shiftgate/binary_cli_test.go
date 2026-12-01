@@ -263,6 +263,36 @@ func TestCLIBinaryUnitRollbackFailureRestoresInstalledBuild(t *testing.T) {
 	}
 }
 
+func TestCLIBinaryStatusShowsRollbackFailureAndCursor(t *testing.T) {
+	c := binaryCLI(t, binaryEntry)
+	st := state.Store{Dir: filepath.Join(filepath.Dir(c.config), "state")}
+	err := st.SaveBinary("tool", &state.BinaryState{Pending: &state.BinaryIntent{
+		Op: "follow", Phase: state.BinaryRollingBack, RollbackStep: "main_pid", RollbackFailedStep: "health",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("text", func(t *testing.T) {
+		if code, output := c.run("status", "tool"); code != 0 ||
+			!strings.Contains(output, "rolling_back/main_pid (failed: health)") {
+			t.Fatalf("status = %d, %q", code, output)
+		}
+	})
+	t.Run("json", func(t *testing.T) {
+		code, output := c.run("status", "--json")
+		var statuses []struct {
+			Pending struct {
+				Step   string `json:"rollback_step"`
+				Failed string `json:"rollback_failed_step"`
+			} `json:"pending"`
+		}
+		if code != 0 || json.Unmarshal([]byte(output), &statuses) != nil || len(statuses) != 1 ||
+			statuses[0].Pending.Step != "main_pid" || statuses[0].Pending.Failed != "health" {
+			t.Fatalf("status --json = %d, %q", code, output)
+		}
+	})
+}
+
 func TestCLIBinaryRequiresCanonicalInstallPath(t *testing.T) {
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {

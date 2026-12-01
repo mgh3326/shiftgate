@@ -390,6 +390,89 @@ func TestBinaryUnitRollbackKeepsLegacyForwardRecord(t *testing.T) {
 	}
 }
 
+func TestBinaryUnitRollbackRetriesOtherQueuedPayload(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.old()
+	b, _ := f.tracedUnit("ready:rollback) exit 6;;")
+	f.interruptUnitAt(checkpointVerifying)
+	s := f.state()
+	p := s.Pending
+	p.FailedStep = "ready"
+	r := binaryRun{Gate: f.gate, bin: b, cur: s}
+	if err := r.prepareRecord(p, "failure", "health_failed", "9", "ready"); err != nil {
+		t.Fatal(err)
+	}
+	queue := f.gate.recordDir("tool")
+	if err := os.Mkdir(queue, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyPath := filepath.Join(queue, p.OpID+".json")
+	f.write(legacyPath, string(p.Record), 0o600)
+	if err := os.Remove(f.ready); err != nil {
+		t.Fatal(err)
+	}
+	f.recoverUnit(3)
+	rollback := f.state().Pending
+	if !rollback.RecordHandled || len(rollback.Record) == 0 {
+		t.Fatalf("rollback failure did not reach the queue: %+v", rollback)
+	}
+	f.write(f.ready, "", 0o600)
+	f.recoverUnit(3)
+	if _, err := os.Stat(f.records); err != nil {
+		t.Fatalf("queued rollback failure did not reach the recorder: %v", err)
+	}
+	if lines := f.recordLines(); len(lines) != 1 || lines[0] != string(rollback.Record) {
+		t.Fatalf("want only the separately queued rollback record, got %q", lines)
+	}
+	if got := f.read(legacyPath); got != string(p.Record) {
+		t.Fatal("retry removed the forward record still owned by the intent")
+	}
+}
+
+func TestBinaryUnitRollbackDeliversPendingFailureBeforeAdvancing(t *testing.T) {
+	for _, failWindow := range []bool{false, true} {
+		t.Run(fmt.Sprintf("window_failure=%t", failWindow), func(t *testing.T) {
+			f := newReleaseFixture(t)
+			f.old()
+			flag := filepath.Join(filepath.Dir(f.path), "reject-ready")
+			f.write(flag, "", 0o600)
+			action := fmt.Sprintf("ready:forward) exit 6;; ready:rollback) [ ! -e %q ] || exit 6;;", flag)
+			if failWindow {
+				action += "health:rollback) exit 6;;"
+			}
+			f.tracedUnit(action)
+			queue := f.gate.recordDir("tool")
+			if err := os.MkdirAll(filepath.Dir(queue), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			f.write(queue, "blocks retry directory", 0o600)
+			if err := os.Remove(f.ready); err != nil {
+				t.Fatal(err)
+			}
+			f.follow(3, "", "")
+			p := f.state().Pending
+			if p == nil || p.RecordHandled || len(p.Record) == 0 {
+				t.Fatalf("want a failure payload saved only in the intent: %+v", p)
+			}
+			for _, path := range []string{flag, queue} {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.write(f.ready, "", 0o600)
+			if failWindow {
+				f.recoverUnit(3)
+			} else {
+				f.recoverUnit(1)
+			}
+			lines := f.recordLines()
+			if len(lines) != 2 || lines[0] != string(p.Record) {
+				t.Fatalf("want the saved ready failure before the new outcome, got %q", lines)
+			}
+		})
+	}
+}
+
 func (f *releaseFixture) assertStoppedUnitRollback(step, failed string) {
 	f.t.Helper()
 	f.assertUnitRollbackCursor(step)
