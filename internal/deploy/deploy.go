@@ -89,6 +89,7 @@ type Gate struct {
 	GitHubWebBaseURL string
 	binaryCheckpoint func(binaryCheckpoint)
 	binaryOpenDir    func(string) (installDirectory, error)
+	recordFileRemove func(string) error
 	Log              io.Writer
 	Now              func() time.Time
 

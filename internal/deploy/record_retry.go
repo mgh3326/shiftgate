@@ -1,11 +1,17 @@
 package deploy
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/mgh3326/shiftgate/internal/config"
 	"github.com/mgh3326/shiftgate/internal/state"
@@ -26,7 +32,17 @@ func (g *Gate) deliverOrKeepRecordAfterError(ctx context.Context, service, opID 
 		return nil
 	}
 	dir := g.recordDir(service)
-	path := filepath.Join(dir, opID+".json")
+	if _, err := g.Cfg.Service(service); err == nil {
+		lock, err := g.lockRecordQueue(context.Background(), service)
+		if err != nil {
+			return err
+		}
+		defer g.unlockRecordQueue(lock)
+	}
+	path, err := recordPath(dir, opID, payload)
+	if err != nil {
+		return err
+	}
 	if hook := g.Cfg.Record; hook != nil && deliveryErr == nil {
 		if err := runRecordCommand(ctx, hook, payload); err == nil {
 			return removeSyncedFile(path)
@@ -51,6 +67,10 @@ func (g *Gate) retryRecords(ctx context.Context, service, pendingOp string) {
 	if g.Cfg.Record == nil || g.recordsDisabled(service) {
 		return
 	}
+	if _, err := g.Cfg.Service(service); err == nil {
+		g.retryContainerRecords(ctx, service, pendingOp)
+		return
+	}
 	dir := g.recordDir(service)
 	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
@@ -69,6 +89,103 @@ func (g *Gate) retryRecords(ctx context.Context, service, pendingOp string) {
 			g.logf("%s: retry record %s: %v", service, entry.Name(), err)
 		}
 	}
+}
+
+func (g *Gate) retryContainerRecords(ctx context.Context, service, pendingOp string) {
+	passCtx, cancel := context.WithTimeout(ctx, g.Cfg.Record.Timeout.D())
+	defer cancel()
+	lock, err := g.lockRecordQueue(passCtx, service)
+	if err != nil {
+		if passCtx.Err() != nil {
+			g.logf("%s: record retry budget ended before queue lock: %v", service, passCtx.Err())
+		} else {
+			g.logf("%s: lock record queue: %v", service, err)
+		}
+		return
+	}
+	defer g.unlockRecordQueue(lock)
+	dir := g.recordDir(service)
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return
+	}
+	if err != nil {
+		g.logf("%s: list pending records: %v", service, err)
+		return
+	}
+	for _, entry := range entries {
+		if passCtx.Err() != nil {
+			return
+		}
+		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") || entry.Name() == pendingOp+".json" {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		if err := g.retryContainerRecord(passCtx, path); err != nil {
+			g.logf("%s: retry record %s: %v", service, entry.Name(), err)
+			if passCtx.Err() != nil {
+				return
+			}
+		}
+	}
+}
+
+func recordPath(dir, opID string, payload []byte) (string, error) {
+	path := filepath.Join(dir, opID+".json")
+	existing, err := os.ReadFile(path)
+	if os.IsNotExist(err) || (err == nil && bytes.Equal(existing, payload)) {
+		return path, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(payload)
+	path = filepath.Join(dir, opID+"-"+hex.EncodeToString(sum[:])+".json")
+	existing, err = os.ReadFile(path)
+	if err == nil && !bytes.Equal(existing, payload) {
+		return "", fmt.Errorf("record payload key collision for operation %s", opID)
+	}
+	if err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
+	return path, nil
+}
+
+func (g *Gate) lockRecordQueue(ctx context.Context, service string) (*os.File, error) {
+	serviceDir := filepath.Join(g.Store.Dir, service)
+	if err := os.MkdirAll(serviceDir, 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(serviceDir, "records.lock"), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			_ = f.Close()
+			return nil, err
+		}
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			_ = f.Close()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func (g *Gate) unlockRecordQueue(lock *os.File) {
+	if lock == nil {
+		return
+	}
+	_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	_ = lock.Close()
 }
 
 func (g *Gate) retryServiceRecords(ctx context.Context, svc *config.Service) {
@@ -97,4 +214,19 @@ func (g *Gate) retryRecord(ctx context.Context, path string) error {
 		return fmt.Errorf("record command failed: %w", err)
 	}
 	return os.Remove(path)
+}
+
+func (g *Gate) retryContainerRecord(ctx context.Context, path string) error {
+	payload, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if err := runRecordCommand(ctx, g.Cfg.Record, payload); err != nil {
+		return fmt.Errorf("record command failed: %w", err)
+	}
+	remove := g.recordFileRemove
+	if remove == nil {
+		remove = removeSyncedFile
+	}
+	return remove(path)
 }

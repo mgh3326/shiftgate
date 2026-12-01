@@ -37,10 +37,10 @@ func TestInvalidRecordConfigExit(t *testing.T) {
 }
 
 func TestRecordOverrideOnlyOffExit(t *testing.T) {
-	for _, value := range []string{"on", "false", "yes"} {
-		t.Run("service/"+value, func(t *testing.T) {
+	for _, tc := range []struct{ name, value string }{{"on", "on"}, {"false", "false"}, {"yes", "yes"}, {"null", "null"}, {"empty", ""}} {
+		t.Run("service/"+tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "services.yaml")
-			cfg := "haproxy: {allowed_binds: [127.0.0.1]}\nservices:\n  - name: web\n    image: ghcr.io/example/web\n    binds: [127.0.0.1:8080]\n    ports: {blue: 18080, green: 18081}\n    health: {http: /healthz}\n    record: " + value + "\n"
+			cfg := "haproxy: {allowed_binds: [127.0.0.1]}\nservices:\n  - name: web\n    image: ghcr.io/example/web\n    binds: [127.0.0.1:8080]\n    ports: {blue: 18080, green: 18081}\n    health: {http: /healthz}\n    record: " + tc.value + "\n"
 			if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -49,9 +49,9 @@ func TestRecordOverrideOnlyOffExit(t *testing.T) {
 				t.Fatalf("exit code = %d, want %d (%s)", got, deploy.CodeConfig, stderr.String())
 			}
 		})
-		t.Run("binary/"+value, func(t *testing.T) {
+		t.Run("binary/"+tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "services.yaml")
-			cfg := "binaries:\n  - name: tool\n    record: " + value + "\n    github: owner/repo\n    asset: tool\n    require_status: [deploy-ok]\n    version: ['{candidate}']\n    layout: {file: /tmp/tool}\n"
+			cfg := "binaries:\n  - name: tool\n    record: " + tc.value + "\n    github: owner/repo\n    asset: tool\n    require_status: [deploy-ok]\n    version: ['{candidate}']\n    layout: {file: /tmp/tool}\n"
 			if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
 				t.Fatal(err)
 			}

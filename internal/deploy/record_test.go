@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"testing/cryptotest"
@@ -22,6 +23,7 @@ import (
 	"github.com/mgh3326/shiftgate/internal/config"
 	"github.com/mgh3326/shiftgate/internal/deploy"
 	"github.com/mgh3326/shiftgate/internal/docker"
+	"github.com/mgh3326/shiftgate/internal/haproxy/haproxytest"
 	"github.com/mgh3326/shiftgate/internal/registry"
 	"github.com/mgh3326/shiftgate/internal/state"
 )
@@ -534,6 +536,156 @@ func TestFollowUpToDateRetriesKeptContainerRecordOnce(t *testing.T) {
 	}
 	if _, err := os.Stat(kept); err != nil {
 		t.Fatalf("failing hook did not keep payload: %v", err)
+	}
+}
+
+func TestContainerRetryBudgetBoundsWholePass(t *testing.T) {
+	h := newHarness(t)
+	h.mustDeploy(1)
+	h.configureRecord("capture")
+	budget := config.Duration(200 * time.Millisecond)
+	h.cfg.Record.Timeout = &budget
+	h.cfg.Record.Command = []string{"/bin/sleep", "10"}
+	dir := filepath.Join(h.store.Dir, "web", "records")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"first", "second", "third"} {
+		payload := []byte(fmt.Sprintf(`{"source":"%s"}`, name))
+		if err := os.WriteFile(filepath.Join(dir, name+".json"), payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.gate.Registry = recordResolver(digest(1))
+	start := time.Now()
+	result, err := h.gate.Follow(context.Background(), "web", "latest")
+	elapsed := time.Since(start)
+	if err != nil || result.Action != deploy.FollowUpToDate {
+		t.Fatalf("bounded retry changed follow result: %+v, %v", result, err)
+	}
+	if elapsed > budget.D()+3*time.Second {
+		t.Fatalf("retry pass exceeded its total hook budget and one process-group cleanup grace: %s", elapsed)
+	}
+	for _, name := range []string{"first", "second", "third"} {
+		if _, err := os.Stat(filepath.Join(dir, name+".json")); err != nil {
+			t.Fatalf("undelivered record %s was not retained: %v", name, err)
+		}
+	}
+}
+
+func TestConcurrentContainerRetriesDeliverQueuedPayloadOnce(t *testing.T) {
+	h := newHarness(t)
+	h.mustDeploy(1)
+	output := h.configureRecord("capture")
+	hook := filepath.Join(t.TempDir(), "append-record")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\ncat >> \"$1\"\nprintf '\\n' >> \"$1\"\nsleep 0.3\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h.cfg.Record.Command = []string{hook, output}
+	dir := filepath.Join(h.store.Dir, "web", "records")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	kept := filepath.Join(dir, "queued-op.json")
+	if err := os.WriteFile(kept, []byte(`{"source":"queued"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.gate.Registry = recordResolver(digest(1))
+	type outcome struct {
+		action string
+		err    error
+	}
+	results := make(chan outcome, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			result, err := h.gate.Follow(context.Background(), "web", "latest")
+			if result != nil {
+				results <- outcome{action: result.Action, err: err}
+				return
+			}
+			results <- outcome{err: err}
+		}()
+	}
+	wg.Wait()
+	close(results)
+	for result := range results {
+		if result.err != nil && deploy.ExitCode(result.err) != deploy.CodeLocked {
+			t.Fatalf("follow failed: %v", result.err)
+		}
+		if result.err == nil && result.action != deploy.FollowUpToDate {
+			t.Fatalf("follow action = %q", result.action)
+		}
+	}
+	lines, err := os.ReadFile(output)
+	if err != nil || strings.Count(string(lines), "\n") != 1 {
+		t.Fatalf("concurrent retry delivered queued payload %q: %v", lines, err)
+	}
+	if _, err := os.Stat(kept); !os.IsNotExist(err) {
+		t.Fatalf("accepted queued payload remains: %v", err)
+	}
+}
+
+func TestRepeatedRecoveryRecordsKeepDistinctPayloads(t *testing.T) {
+	h := newHarness(t)
+	h.mustDeploy(1)
+	h.docker.imageInfo[digest(2)] = docker.ImageInfo{Revision: revision2}
+	output := h.configureRecord("capture")
+	capture := append([]string(nil), h.cfg.Record.Command...)
+	h.cfg.Record.Command = []string{"/bin/false"}
+	drained := false
+	h.fake.Hook(func(cmd string) *haproxytest.Action {
+		switch {
+		case cmd == "set server bk_web/blue state drain":
+			drained = true
+			return &haproxytest.Action{Apply: true, Hang: true}
+		case !drained:
+			return nil
+		case strings.HasPrefix(cmd, "show servers state"):
+			return &haproxytest.Action{Reply: "Permission denied\n"}
+		case strings.HasPrefix(cmd, "set server bk_web/blue state ready"):
+			return &haproxytest.Action{Reply: "Permission denied\n"}
+		default:
+			return nil
+		}
+	})
+	_, err := h.gate.Deploy(context.Background(), "web", digest(2))
+	if deploy.ExitCode(err) != deploy.CodeRecovery {
+		t.Fatalf("deploy exit = %v, want recovery required", err)
+	}
+	h.fake.Hook(nil)
+	if _, err := h.gate.Recover(context.Background(), "web"); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(h.store.Dir, "web", "records")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payloads [][]byte
+	for _, entry := range entries {
+		if entry.Type().IsRegular() && strings.HasSuffix(entry.Name(), ".json") {
+			payload, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			payloads = append(payloads, payload)
+		}
+	}
+	if len(payloads) != 2 || string(payloads[0]) == string(payloads[1]) {
+		t.Fatalf("expected two distinct pending records for one op ID, got %q", payloads)
+	}
+	h.cfg.Record.Command = capture
+	h.gate.Registry = recordResolver(digest(2))
+	result, err := h.gate.Follow(context.Background(), "web", "latest")
+	if err != nil || result.Action != deploy.FollowUpToDate {
+		t.Fatalf("follow retry = %+v, %v", result, err)
+	}
+	lines, err := os.ReadFile(output)
+	if err != nil || strings.Count(string(lines), "\n") != 2 {
+		t.Fatalf("distinct records delivered = %q, %v", lines, err)
 	}
 }
 

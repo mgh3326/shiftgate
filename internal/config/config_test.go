@@ -222,17 +222,17 @@ func TestRecordOptOutConfig(t *testing.T) {
 		t.Fatalf("service record: off = %+v, %v", off, err)
 	}
 
-	for _, value := range []string{"on", "false", "yes", "true", "trueish"} {
-		t.Run("service/"+value, func(t *testing.T) {
-			_, err := config.Parse([]byte(strings.Replace(base, "    image:", "    record: "+value+"\n    image:", 1)))
+	for _, value := range []struct{ name, yaml string }{{"on", "on"}, {"false", "false"}, {"yes", "yes"}, {"null", "null"}, {"empty", ""}} {
+		t.Run("service/"+value.name, func(t *testing.T) {
+			_, err := config.Parse([]byte(strings.Replace(base, "    image:", "    record: "+value.yaml+"\n    image:", 1)))
 			if err == nil || !strings.Contains(err.Error(), "record must be the literal value off") {
-				t.Fatalf("record: %s error = %v", value, err)
+				t.Fatalf("record: %s error = %v", value.name, err)
 			}
 		})
-		t.Run("binary/"+value, func(t *testing.T) {
-			_, err := config.Parse(binaryConfig(t, value))
+		t.Run("binary/"+value.name, func(t *testing.T) {
+			_, err := config.Parse(binaryConfig(t, value.yaml))
 			if err == nil || !strings.Contains(err.Error(), "record must be the literal value off") {
-				t.Fatalf("record: %s error = %v", value, err)
+				t.Fatalf("record: %s error = %v", value.name, err)
 			}
 		})
 	}

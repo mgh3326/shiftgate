@@ -253,6 +253,9 @@ func Load(path string) (*File, error) {
 
 // Parse decodes services.yaml strictly (unknown keys are errors).
 func Parse(b []byte) (*File, error) {
+	if err := validateRecordOverrides(b); err != nil {
+		return nil, fmt.Errorf("services.yaml: %w", err)
+	}
 	var f File
 	dec := yaml.NewDecoder(bytes.NewReader(b))
 	dec.KnownFields(true)
@@ -275,6 +278,39 @@ func Parse(b []byte) (*File, error) {
 		return nil, fmt.Errorf("services.yaml: %w", err)
 	}
 	return &f, nil
+}
+
+func validateRecordOverrides(b []byte) error {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(b, &doc); err != nil {
+		return err
+	}
+	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return nil
+	}
+	root := doc.Content[0]
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		section := root.Content[i]
+		if section.Value != "services" && section.Value != "binaries" {
+			continue
+		}
+		items := root.Content[i+1]
+		if items.Kind != yaml.SequenceNode {
+			continue
+		}
+		for _, item := range items.Content {
+			if item.Kind != yaml.MappingNode {
+				continue
+			}
+			for j := 0; j+1 < len(item.Content); j += 2 {
+				key, value := item.Content[j], item.Content[j+1]
+				if key.Value == "record" && (value.Kind != yaml.ScalarNode || value.Tag != "!!str" || value.Value != "off") {
+					return fmt.Errorf("line %d: record must be the literal value off", value.Line)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (f *File) defaults() {
