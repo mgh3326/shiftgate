@@ -17,6 +17,7 @@ import (
 
 // ServiceStatus is one service in `shiftgate status`.
 type ServiceStatus struct {
+	Binary     *BinaryStatus           `json:"-"`
 	Name       string                  `json:"name"`
 	Static     bool                    `json:"static,omitempty"`
 	Backend    string                  `json:"backend"`
@@ -110,6 +111,10 @@ func (g *Gate) Status(ctx context.Context) []ServiceStatus {
 			}
 		}
 		out = append(out, ss)
+	}
+	for _, bin := range g.Cfg.Binaries {
+		binary := g.BinaryStatus(bin.Name)
+		out = append(out, ServiceStatus{Name: bin.Name, Binary: &binary, Errors: binary.Errors})
 	}
 	return out
 }

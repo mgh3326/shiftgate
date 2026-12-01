@@ -16,7 +16,7 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 	defer lock.Unlock()
 	p := r.cur.Pending
 	pendingOp := ""
-	if p != nil {
+	if p != nil && !p.RecordHandled {
 		pendingOp = p.OpID
 	}
 	r.retryRecords(ctx, name, pendingOp)
@@ -96,13 +96,16 @@ func (r *binaryRun) restore(ctx context.Context, p *state.BinaryIntent, cause er
 	}
 	if err := r.restorePrevious(ctx, p); err != nil {
 		r.cur.Hold = &state.BinaryHold{Tag: p.Tag, Reason: "start_failed", At: r.now()}
-		alreadyRecorded := len(p.Record) != 0
 		if saveErr := r.prepareRecord(p, "failure", "rollback_restore", "rollback_restore", "restore"); saveErr != nil {
 			return r.recoveryError("restore failed (%v); save failure: %v", err, saveErr)
 		}
-		if !alreadyRecorded {
+		if !p.RecordHandled {
 			if saveErr := r.deliverOrKeepRecord(ctx, r.bin.Name, p.OpID, p.Record); saveErr != nil {
 				return r.recoveryError("restore failed (%v); persist failed record delivery: %v", err, saveErr)
+			}
+			p.RecordHandled = true
+			if saveErr := r.saveIntent(p); saveErr != nil {
+				return saveErr
 			}
 		}
 		return r.recoveryError("rollback_restore: %v", err)

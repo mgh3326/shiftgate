@@ -38,7 +38,13 @@ commands:
   check [<service>] [--heal] [--ping-url-env NAME]
                                        verify the active colour runs, answers health and is UP in HAProxy;
                                        --heal restarts a failing active container once (never flips)
-  status [--json]                      committed state, HAProxy servers and containers
+  follow <binary>                      install a newer published GitHub release
+  deploy <binary> --release vX.Y.Z       install a named release
+  rollback <binary>                     install the newest kept release
+  recover <binary>                      resolve an interrupted binary install
+  hold <service|binary> --reason TEXT   pause automatic follow
+  unhold <service|binary>               resume automatic follow
+  status [<binary>] [--json]            committed state, HAProxy servers, containers and binaries
   render [--no-reload] [--dry-run] [--allow-wildcard-bind]
                                        generate, validate (haproxy -c), install and reload the HAProxy config
   prune [<service>]                    remove old local images, keeping keep_digests per service
@@ -93,11 +99,22 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	switch cmd {
 	case "deploy":
 		digest := fs.String("digest", "", "image digest sha256:… to promote")
+		release := fs.String("release", "", "release tag vX.Y.Z to install")
 		name, ok := oneService(fs, rest, stderr)
 		if !ok {
 			return deploy.CodeUsage
 		}
-		if *digest == "" {
+		if cfg.Binary(name) != nil {
+			if *digest != "" {
+				fmt.Fprintln(stderr, "shiftgate: binary deploy takes --release vX.Y.Z")
+				return deploy.CodeUsage
+			}
+			var res *deploy.BinaryResult
+			res, err2 = g.DeployBinary(ctx, name, *release)
+			printBinaryResult(stdout, cmd, res)
+			break
+		}
+		if *digest == "" || *release != "" {
 			fmt.Fprintln(stderr, "shiftgate: deploy needs --digest sha256:…")
 			return deploy.CodeUsage
 		}
@@ -109,6 +126,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if !ok {
 			return deploy.CodeUsage
 		}
+		if cfg.Binary(name) != nil {
+			var res *deploy.BinaryResult
+			res, err2 = g.RollbackBinary(ctx, name)
+			printBinaryResult(stdout, cmd, res)
+			break
+		}
 		var res *deploy.Result
 		res, err2 = g.Rollback(ctx, name)
 		printResult(stdout, res)
@@ -116,6 +139,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		name, ok := oneService(fs, rest, stderr)
 		if !ok {
 			return deploy.CodeUsage
+		}
+		if cfg.Binary(name) != nil {
+			var res *deploy.BinaryResult
+			res, err2 = g.RecoverBinary(ctx, name)
+			printBinaryResult(stdout, cmd, res)
+			break
 		}
 		var msg string
 		msg, err2 = g.Recover(ctx, name)
@@ -128,6 +157,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if !ok {
 			return deploy.CodeUsage
 		}
+		if cfg.Binary(name) != nil {
+			if *tag != "" {
+				fmt.Fprintln(stderr, "shiftgate: binary follow discovers the latest release")
+				return deploy.CodeUsage
+			}
+			var res *deploy.BinaryResult
+			res, err2 = g.FollowBinary(ctx, name)
+			printBinaryResult(stdout, cmd, res)
+			break
+		}
 		if *tag == "" {
 			fmt.Fprintln(stderr, "shiftgate: follow needs --tag TAG")
 			return deploy.CodeUsage
@@ -135,6 +174,20 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		var res *deploy.FollowResult
 		res, err2 = g.Follow(ctx, name, *tag)
 		printFollow(stdout, res)
+	case "hold", "unhold":
+		var reason *string
+		if cmd == "hold" {
+			reason = fs.String("reason", "", "why automatic follow is paused")
+		}
+		name, ok := oneService(fs, rest, stderr)
+		if !ok {
+			return deploy.CodeUsage
+		}
+		if reason != nil {
+			err2 = g.Hold(ctx, name, *reason)
+		} else {
+			err2 = g.Unhold(ctx, name)
+		}
 	case "check":
 		heal := fs.Bool("heal", false, "restart a failing active container once, then re-check")
 		pingEnv := fs.String("ping-url-env", "", "environment variable holding a healthchecks-style ping URL")
@@ -169,10 +222,24 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	case "status":
 		asJSON := fs.Bool("json", false, "print JSON")
-		if fs.Parse(rest) != nil || fs.NArg() != 0 {
+		var name string
+		if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+			name, rest = rest[0], rest[1:]
+		}
+		if fs.Parse(rest) != nil || fs.NArg() > 1 || (name != "" && fs.NArg() != 0) {
 			return deploy.CodeUsage
 		}
-		printStatus(stdout, g.Status(ctx), *asJSON)
+		if name == "" {
+			name = fs.Arg(0)
+		}
+		if name == "" {
+			printStatus(stdout, g.Status(ctx), *asJSON)
+		} else if cfg.Binary(name) != nil {
+			binary := g.BinaryStatus(name)
+			printStatus(stdout, []deploy.ServiceStatus{{Name: name, Binary: &binary, Errors: binary.Errors}}, *asJSON)
+		} else {
+			return deploy.CodeUsage
+		}
 	case "render":
 		var o deploy.RenderOptions
 		fs.BoolVar(&o.NoReload, "no-reload", false, "install the file but do not reload HAProxy")
@@ -283,6 +350,10 @@ func printFollow(w io.Writer, r *deploy.FollowResult) {
 	case deploy.FollowUpToDate:
 		fmt.Fprintf(w, "follow %s: %s is %s, already active\n", r.Service, r.Tag, shortDigest(r.Digest))
 	case deploy.FollowHeld:
+		if r.Hold == nil {
+			fmt.Fprintf(w, "follow %s: held (%s)\n", r.Service, r.Reason)
+			return
+		}
 		fmt.Fprintf(w, "follow %s: %s is %s, held (%s, op %s); waiting for a new digest\n",
 			r.Service, r.Tag, shortDigest(r.Digest), r.Hold.Reason, r.Hold.OpID)
 	case deploy.FollowWaiting:
@@ -290,6 +361,21 @@ func printFollow(w io.Writer, r *deploy.FollowResult) {
 	case deploy.FollowDeployed:
 		printResult(w, r.Deploy)
 	}
+}
+
+func printBinaryResult(w io.Writer, op string, r *deploy.BinaryResult) {
+	if r == nil {
+		return
+	}
+	fmt.Fprintf(w, "%s %s:", op, r.Name)
+	if r.Tag != "" {
+		fmt.Fprintf(w, " %s", r.Tag)
+	}
+	fmt.Fprint(w, " ", r.Action)
+	if r.Reason != "" {
+		fmt.Fprintf(w, " (%s)", r.Reason)
+	}
+	fmt.Fprintln(w)
 }
 
 // checkReport renders one line per service.
@@ -323,6 +409,33 @@ func printStatus(w io.Writer, all []deploy.ServiceStatus, asJSON bool) {
 		active, digest, prev, swap, result := "-", "-", "-", "-", "-"
 		if s.Static {
 			active = "static"
+		}
+		if b := s.Binary; b != nil {
+			active = "binary"
+			if b.InstalledTag != "" {
+				active, digest = b.InstalledTag, shortDigest("sha256:"+b.SHA256)
+			}
+			if b.Previous != nil {
+				prev = b.Previous.Tag
+			}
+			if b.LastOp != nil {
+				result = b.LastOp.Result
+			}
+			if b.Gate != nil {
+				result = "waiting (" + b.Gate.Reason + ")"
+			}
+			if b.Hold != nil {
+				result = "held (" + b.Hold.Tag + ": " + b.Hold.Reason + ")"
+			}
+			if b.ManualHold != nil {
+				result = "held (manual: " + b.ManualHold.Reason + ")"
+			}
+			if b.Pending != nil {
+				result = "PENDING " + b.Pending.Op + "/" + string(b.Pending.Phase)
+				if b.Pending.RollbackStep != "" {
+					result += "/" + b.Pending.RollbackStep
+				}
+			}
 		}
 		if st := s.State; st != nil {
 			if st.Active != nil {

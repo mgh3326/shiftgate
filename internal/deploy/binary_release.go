@@ -28,17 +28,15 @@ func (r *binaryRun) webURL(segment string) string {
 }
 
 func (r *binaryRun) latest(ctx context.Context) (string, error) {
-	client := http.Client{
-		Timeout: 10 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	// RoundTrip leaves Location parsing to us, including a malformed
+	// redirect, which is a bad latest tag rather than a network error.
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, r.webURL("latest"), nil)
 	if err != nil {
 		return "", err
 	}
-	resp, err := client.Do(req)
+	resp, err := http.DefaultTransport.RoundTrip(req)
 	if err != nil {
 		return "", err
 	}

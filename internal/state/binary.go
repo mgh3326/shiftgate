@@ -56,6 +56,7 @@ type BinaryIntent struct {
 	CreatedTarget bool            `json:"created_target"`
 	RollbackStep  string          `json:"rollback_step"`
 	Record        json.RawMessage `json:"record"`
+	RecordHandled bool            `json:"record_handled,omitempty"`
 	Candidate     BinaryRelease   `json:"candidate"`
 	Previous      *BinaryRelease  `json:"previous,omitempty"`
 }
@@ -87,6 +88,15 @@ func (s *BinaryState) Installed(path string) *BinaryRelease {
 		return nil
 	}
 	return &BinaryRelease{Tag: s.InstalledTag, Asset: s.InstalledAsset, SHA256: s.InstalledSHA256, Commit: s.InstalledCommit, Path: path}
+}
+
+func (s *BinaryState) Previous() *BinaryRelease {
+	for _, kept := range s.Kept {
+		if kept.Tag != s.InstalledTag {
+			return &kept
+		}
+	}
+	return nil
 }
 
 func (s *BinaryState) Install(r BinaryRelease) {

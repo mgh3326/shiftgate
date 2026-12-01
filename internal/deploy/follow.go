@@ -39,7 +39,7 @@ var holdResults = map[string]bool{"unhealthy": true, "target_not_running": true,
 
 // Follow resolves svc's image at tag and deploys the digest when it differs
 // from the active one. It is a no-op when the digest is active or held. The
-// registry is asked before any lock is taken; the decision and the deploy
+// registry is asked before any lock is taken unless a manual hold is set; the decision and the deploy
 // run under the service lock, so a concurrent deploy makes it exit 75.
 func (g *Gate) Follow(ctx context.Context, name, tag string) (*FollowResult, error) {
 	svc, err := g.blueGreen(name)
@@ -48,6 +48,11 @@ func (g *Gate) Follow(ctx context.Context, name, tag string) (*FollowResult, err
 	}
 	if !registry.ValidTag(tag) {
 		return nil, fail(CodeUsage, "--tag %q is not a valid image tag", tag)
+	}
+	// Read committed state before consulting the registry, then check again
+	// under the service lock so a hold arriving during resolution wins.
+	if cur, err := g.Store.Load(name); err == nil && cur.ManualHold != nil {
+		return manualFollowResult(name, tag, cur.ManualHold), nil
 	}
 	if svc.Follow != nil && os.Getenv("DOCKER_DEFAULT_PLATFORM") != "" {
 		return nil, fail(CodeConfig, "follow.require_status needs DOCKER_DEFAULT_PLATFORM unset: inspection and docker run must select the same image")
@@ -77,6 +82,9 @@ func (g *Gate) Follow(ctx context.Context, name, tag string) (*FollowResult, err
 		return nil, err
 	}
 	cur := ss.cur
+	if cur.ManualHold != nil {
+		return manualFollowResult(name, tag, cur.ManualHold), nil
+	}
 	res := &FollowResult{Service: name, Tag: tag, Digest: digest}
 	if cur.Gate != nil && cur.Gate.Digest != digest {
 		cur.Gate = nil
@@ -122,4 +130,8 @@ func (g *Gate) Follow(ctx context.Context, name, tag string) (*FollowResult, err
 	}
 	res.Action, res.Deploy = FollowDeployed, dres
 	return res, nil
+}
+
+func manualFollowResult(name, tag string, hold *state.ManualHold) *FollowResult {
+	return &FollowResult{Service: name, Tag: tag, Action: FollowHeld, Reason: "manual: " + hold.Reason}
 }

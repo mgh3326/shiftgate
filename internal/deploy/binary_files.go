@@ -193,6 +193,9 @@ func (f binaryFiles) activate(ctx context.Context, sum string) (bool, error) {
 	if !ok {
 		return false, errors.New("staged file failed checksum or context verification")
 	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if err := os.Rename(f.path+".new", f.path); err != nil {
 		return false, err
 	}

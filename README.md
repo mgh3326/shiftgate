@@ -346,6 +346,36 @@ tag does not point at, the next `follow` run replaces it with the tag's
 digest when it is eligible. Pause the follow job while you run a
 hand-picked version.
 
+### Following a release binary
+
+Use `binaries:` for a unitless executable installed at a single file path.
+`shiftgate follow shiftgate` checks the latest published GitHub release, its
+required commit statuses and the asset checksum before replacing the file.
+The version command must print the release tag on its own line. A
+binary-only config can omit `services` and `haproxy`.
+
+```yaml
+binaries:
+  - name: shiftgate
+    github: mgh3326/shiftgate
+    asset: shiftgate-linux-arm64
+    require_status: [deploy-ok]
+    recheck: 5m
+    version: ["/usr/local/libexec/shiftgate-release-version", "{candidate}"]
+    layout: {file: /usr/local/bin/shiftgate}
+    keep: 3
+    timeout: 15m
+```
+
+In this example, `shiftgate-release-version` is a local wrapper that runs
+the supplied candidate with its `version` subcommand and prints the `vX.Y.Z` tag. Use
+`deploy shiftgate --release vX.Y.Z` for a named release, `rollback shiftgate`
+for the newest kept copy, and `recover shiftgate` after an interrupted
+install. `hold shiftgate --reason TEXT` pauses follow and `unhold shiftgate`
+resumes it. See [the release-binary design](docs/release-binary-follow.md)
+for state and recovery details. Binary lifecycle hooks, restart and the
+symlink layout come in later releases.
+
 ### Push-based CI over SSH (alternative)
 
 [`examples/github-actions/shiftgate-deploy.yml`](examples/github-actions/shiftgate-deploy.yml)

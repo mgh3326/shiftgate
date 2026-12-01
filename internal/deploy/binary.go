@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -51,7 +52,7 @@ func (g *Gate) beginBinary(name string) (*binaryRun, *state.Lock, error) {
 		cur = &state.BinaryState{}
 	} else if err != nil {
 		_ = lock.Unlock()
-		return nil, nil, fail(CodeRecovery, "%v", err)
+		return nil, nil, fail(CodeFailed, "%v", err)
 	}
 	return &binaryRun{Gate: g, bin: bin, cur: cur}, lock, nil
 }
@@ -174,7 +175,7 @@ func (g *Gate) runBinary(ctx context.Context, name, op, tag string) (*BinaryResu
 	var candidate state.BinaryRelease
 	switch op {
 	case "rollback":
-		previous := r.previous()
+		previous := r.cur.Previous()
 		if previous == nil {
 			return nil, fail(CodeFailed, "%s: no kept binary to roll back to", name)
 		}
@@ -212,11 +213,6 @@ func (g *Gate) runBinary(ctx context.Context, name, op, tag string) (*BinaryResu
 		if err := r.downloadCandidate(ctx, candidate); err != nil {
 			return nil, err
 		}
-		defer func() {
-			if err := removeSyncedFile(candidate.Path); err != nil {
-				r.logf("%s: remove download: %v", name, err)
-			}
-		}()
 	}
 
 	p := &state.BinaryIntent{OpID: state.NewOpID(), Op: op, Tag: candidate.Tag, Candidate: candidate}
@@ -231,6 +227,7 @@ func (g *Gate) runBinary(ctx context.Context, name, op, tag string) (*BinaryResu
 	}
 	host, err := r.Store.LockHost(true, r.hostWait())
 	if err != nil {
+		r.removeDownload(p)
 		return nil, lockErr(err)
 	}
 	defer host.Unlock()
@@ -288,7 +285,7 @@ func (r *binaryRun) install(ctx context.Context, p *state.BinaryIntent) (*Binary
 		}
 		return nil, r.restore(ctx, p, err)
 	}
-	if p.Previous != nil && p.Previous.Tag != p.Tag {
+	if p.Previous != nil {
 		r.cur.Kept = slices.DeleteFunc(r.cur.Kept, func(kept state.BinaryRelease) bool { return kept.Tag == p.Previous.Tag })
 		r.cur.Kept = append([]state.BinaryRelease{*p.Previous}, r.cur.Kept...)
 		if p.Op == "rollback" {
@@ -359,15 +356,6 @@ func (r *binaryRun) ensureStaged(ctx context.Context, files binaryFiles, p *stat
 	return files.stage(ctx, target.Path, target.SHA256)
 }
 
-func (r *binaryRun) previous() *state.BinaryRelease {
-	for _, kept := range r.cur.Kept {
-		if kept.Tag != r.cur.InstalledTag {
-			return &kept
-		}
-	}
-	return nil
-}
-
 func (r *binaryRun) prune(ctx context.Context) {
 	if len(r.cur.Kept) == 0 {
 		return
@@ -436,6 +424,10 @@ func (r *binaryRun) prepareRecord(p *state.BinaryIntent, outcome, reason, step, 
 		}
 		if ref := releaseRef(&p.Candidate); ref != nil {
 			record.DeployedRef = *ref
+		} else {
+			// A rollback can install an adopted kept file with only
+			// local provenance. Name that file rather than a GitHub asset.
+			record.DeployedRef = filepath.Base(p.Candidate.Path) + "@sha256:" + p.Candidate.SHA256
 		}
 		record.PreviousRef = releaseRef(p.Previous)
 		if outcome == "failure" {
@@ -458,14 +450,20 @@ func releaseRef(release *state.BinaryRelease) *string {
 	return &ref
 }
 
-func (r *binaryRun) finish(ctx context.Context, p *state.BinaryIntent) error {
-	if p.Op != "rollback" {
+func (r *binaryRun) removeDownload(p *state.BinaryIntent) {
+	if p.Op != "rollback" && config.ValidReleaseTag(p.Tag) {
 		if err := removeSyncedFile(r.downloadPath(p.Tag)); err != nil {
 			r.logf("%s: remove download: %v", r.bin.Name, err)
 		}
 	}
-	if err := r.deliverOrKeepRecord(ctx, r.bin.Name, p.OpID, p.Record); err != nil {
-		return r.recoveryError("persist failed record delivery: %v", err)
+}
+
+func (r *binaryRun) finish(ctx context.Context, p *state.BinaryIntent) error {
+	r.removeDownload(p)
+	if !p.RecordHandled {
+		if err := r.deliverOrKeepRecord(ctx, r.bin.Name, p.OpID, p.Record); err != nil {
+			return r.recoveryError("persist failed record delivery: %v", err)
+		}
 	}
 	r.cur.Pending = nil
 	if err := r.save(); err != nil {
