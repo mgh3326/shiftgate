@@ -320,23 +320,35 @@ func (g *Gate) Render(ctx context.Context, o RenderOptions) ([]byte, error) {
 	if o.NoReload {
 		return data, nil
 	}
-	var oldPID *int
+	var oldInfo *haproxy.RuntimeInfo
 	if len(g.blueGreenBackends()) != 0 {
-		if pid, err := g.runtimePID(ctx); err == nil {
-			oldPID = &pid
+		for attempt := 0; attempt < 3; attempt++ {
+			if info, err := g.runtimeInfo(ctx); err == nil {
+				oldInfo = &info
+				break
+			}
+			if attempt < 2 {
+				timer := time.NewTimer(200 * time.Millisecond)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+				}
+			}
 		}
 	}
+	reloadAt := time.Now()
 	if err := haproxy.Reload(ctx, g.Cfg); err != nil {
 		return nil, fail(CodeFailed, "%v", err)
 	}
 	wait := g.Cfg.HAProxy.ReloadWait.D()
-	condition, err := g.waitForReload(ctx, wait, oldPID)
+	condition, err := g.waitForReload(ctx, wait, oldInfo, reloadAt)
 	if err != nil {
 		if condition == "old worker" {
-			return nil, fail(CodeFailed, "render: reloaded, but HAProxy still answers from the old worker (pid %d) after %s", *oldPID, wait)
+			return nil, fail(CodeFailed, "render: reloaded, but HAProxy still answers from the old worker (pid %d) after %s", oldInfo.PID, wait)
 		}
-		if condition == "worker identity" {
-			return nil, fail(CodeFailed, "render: reloaded, but HAProxy worker identity could not be verified after %s: %v", wait, err)
+		if condition == "new worker" || condition == "worker identity" {
+			return nil, fail(CodeFailed, "render: reloaded, but could not confirm a new HAProxy worker after %s: %v", wait, err)
 		}
 		backend := condition
 		return nil, fail(CodeFailed, "render: reloaded, but HAProxy does not serve backend %s yet after %s: %v", backend, wait, err)
@@ -344,16 +356,16 @@ func (g *Gate) Render(ctx context.Context, o RenderOptions) ([]byte, error) {
 	return data, nil
 }
 
-type runtimePIDReader interface {
-	PID(context.Context) (int, error)
+type runtimeInfoReader interface {
+	Info(context.Context) (haproxy.RuntimeInfo, error)
 }
 
-func (g *Gate) runtimePID(ctx context.Context) (int, error) {
-	r, ok := g.Router.(runtimePIDReader)
+func (g *Gate) runtimeInfo(ctx context.Context) (haproxy.RuntimeInfo, error) {
+	r, ok := g.Router.(runtimeInfoReader)
 	if !ok {
-		return 0, fmt.Errorf("HAProxy runtime does not report process identity")
+		return haproxy.RuntimeInfo{}, fmt.Errorf("HAProxy runtime does not report process identity")
 	}
-	return r.PID(ctx)
+	return r.Info(ctx)
 }
 
 func (g *Gate) blueGreenBackends() []string {
@@ -369,7 +381,7 @@ func (g *Gate) blueGreenBackends() []string {
 // waitForReload keeps Render's host lock held until each blue-green backend
 // appears in the runtime API with both colour names. Static upstreams are
 // configured outside shiftgate's blue-green lifecycle and need no wait.
-func (g *Gate) waitForReload(ctx context.Context, wait time.Duration, oldPID *int) (string, error) {
+func (g *Gate) waitForReload(ctx context.Context, wait time.Duration, oldInfo *haproxy.RuntimeInfo, reloadAt time.Time) (string, error) {
 	backends := g.blueGreenBackends()
 	if len(backends) == 0 {
 		return "", nil
@@ -381,21 +393,37 @@ func (g *Gate) waitForReload(ctx context.Context, wait time.Duration, oldPID *in
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 
+	lastWorkerCondition := ""
+	var lastWorkerErr error
 	for {
-		workerReady := oldPID == nil
-		workerUnchanged := false
-		var workerErr error
-		if oldPID != nil {
-			pid, err := g.runtimePID(waitCtx)
-			switch {
-			case err != nil:
-				workerErr = err
-			case pid == *oldPID:
-				workerUnchanged = true
-				workerErr = fmt.Errorf("runtime still reports pid %d", pid)
-			default:
-				workerReady = true
+		workerReady := false
+		info, infoErr := g.runtimeInfo(waitCtx)
+		if infoErr == nil {
+			if oldInfo != nil {
+				if info.PID == oldInfo.PID {
+					lastWorkerCondition = "old worker"
+					lastWorkerErr = fmt.Errorf("runtime still reports pid %d", info.PID)
+				} else {
+					workerReady = true
+					lastWorkerCondition, lastWorkerErr = "", nil
+				}
+			} else {
+				elapsed := time.Since(reloadAt)
+				elapsedSeconds := int64(elapsed / time.Second)
+				if elapsed%time.Second != 0 {
+					elapsedSeconds++
+				}
+				maxUptime := elapsedSeconds + 1
+				if info.UptimeSec <= maxUptime {
+					workerReady = true
+					lastWorkerCondition, lastWorkerErr = "", nil
+				} else {
+					lastWorkerCondition = "new worker"
+					lastWorkerErr = fmt.Errorf("runtime worker uptime is %ds", info.UptimeSec)
+				}
 			}
+		} else if lastWorkerCondition == "" {
+			lastWorkerCondition, lastWorkerErr = "worker identity", infoErr
 		}
 
 		failedBackend := ""
@@ -422,7 +450,7 @@ func (g *Gate) waitForReload(ctx context.Context, wait time.Duration, oldPID *in
 				}
 			}
 			if err != nil {
-				if waitCtx.Err() != nil && oldPID != nil && !workerReady {
+				if waitCtx.Err() != nil && !workerReady {
 					break // this request did not return a runtime observation
 				}
 				failedBackend, backendErr, allReady = backend, err, false
@@ -432,11 +460,8 @@ func (g *Gate) waitForReload(ctx context.Context, wait time.Duration, oldPID *in
 			if failedBackend != "" {
 				return failedBackend, backendErr
 			}
-			if oldPID != nil && !workerReady {
-				if workerUnchanged {
-					return "old worker", workerErr
-				}
-				return "worker identity", workerErr
+			if !workerReady && lastWorkerCondition != "" {
+				return lastWorkerCondition, lastWorkerErr
 			}
 			return backends[0], waitCtx.Err()
 		}
@@ -449,11 +474,8 @@ func (g *Gate) waitForReload(ctx context.Context, wait time.Duration, oldPID *in
 			if failedBackend != "" {
 				return failedBackend, backendErr
 			}
-			if oldPID != nil && !workerReady {
-				if workerUnchanged {
-					return "old worker", workerErr
-				}
-				return "worker identity", workerErr
+			if !workerReady && lastWorkerCondition != "" {
+				return lastWorkerCondition, lastWorkerErr
 			}
 			return backends[0], waitCtx.Err()
 		}

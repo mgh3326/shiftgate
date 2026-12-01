@@ -72,6 +72,12 @@ type Runtime struct {
 	Timeout time.Duration
 }
 
+// RuntimeInfo is the process identity reported by HAProxy's `show info`.
+type RuntimeInfo struct {
+	PID       int
+	UptimeSec int64
+}
+
 // Command sends one runtime-API command and returns the full answer.
 func (r Runtime) Command(ctx context.Context, line string) (string, error) {
 	if strings.ContainsAny(line, "\n\r;") {
@@ -102,33 +108,48 @@ func (r Runtime) Command(ctx context.Context, line string) (string, error) {
 	return string(out), nil
 }
 
-// PID reports the process serving the runtime socket, as reported by
-// `show info`. A reload wait compares it before and after the reload.
-func (r Runtime) PID(ctx context.Context) (int, error) {
+// Info reports the process identity serving the runtime socket, as reported
+// by `show info`.
+func (r Runtime) Info(ctx context.Context) (RuntimeInfo, error) {
 	out, err := r.Command(ctx, "show info")
 	if err != nil {
-		return 0, err
+		return RuntimeInfo{}, err
 	}
-	return parseInfoPID(out)
+	return parseRuntimeInfo(out)
 }
 
-func parseInfoPID(out string) (int, error) {
+func parseRuntimeInfo(out string) (RuntimeInfo, error) {
 	sc := bufio.NewScanner(strings.NewReader(out))
+	var info RuntimeInfo
+	var gotPID, gotUptime bool
 	for sc.Scan() {
 		key, value, ok := strings.Cut(strings.TrimSpace(sc.Text()), ":")
-		if !ok || strings.TrimSpace(key) != "Pid" {
+		if !ok {
 			continue
 		}
-		pid, err := strconv.Atoi(strings.TrimSpace(value))
-		if err != nil || pid <= 0 {
-			return 0, fmt.Errorf("invalid HAProxy Pid %q", strings.TrimSpace(value))
+		value = strings.TrimSpace(value)
+		switch strings.TrimSpace(key) {
+		case "Pid":
+			pid, err := strconv.Atoi(value)
+			if err != nil || pid <= 0 {
+				return RuntimeInfo{}, fmt.Errorf("invalid HAProxy Pid %q", value)
+			}
+			info.PID, gotPID = pid, true
+		case "Uptime_sec":
+			uptime, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || uptime < 0 {
+				return RuntimeInfo{}, fmt.Errorf("invalid HAProxy Uptime_sec %q", value)
+			}
+			info.UptimeSec, gotUptime = uptime, true
 		}
-		return pid, nil
 	}
 	if err := sc.Err(); err != nil {
-		return 0, fmt.Errorf("read HAProxy show info: %w", err)
+		return RuntimeInfo{}, fmt.Errorf("read HAProxy show info: %w", err)
 	}
-	return 0, fmt.Errorf("HAProxy show info has no Pid field")
+	if !gotPID || !gotUptime {
+		return RuntimeInfo{}, fmt.Errorf("HAProxy show info is missing Pid or Uptime_sec")
+	}
+	return info, nil
 }
 
 // SetState sends `set server <backend>/<server> state <state>`. HAProxy

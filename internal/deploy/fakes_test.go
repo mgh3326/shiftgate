@@ -48,26 +48,30 @@ type fakeDocker struct {
 // renderWaitRouter hides the backend until the configured Servers poll. A
 // zero showAfter keeps it unavailable for the whole render wait.
 type renderWaitRouter struct {
-	base           haproxy.Router
-	showAfter      int
-	changeAtPoll   int
-	failInitialPID bool
-	calls          int
-	pidReads       int
-	mu             sync.Mutex
+	base             haproxy.Router
+	showAfter        int
+	changeAtPoll     int
+	failInitialInfo  bool
+	postReloadUptime int64
+	calls            int
+	infoReads        int
+	mu               sync.Mutex
 }
 
-func (r *renderWaitRouter) PID(ctx context.Context) (int, error) {
+func (r *renderWaitRouter) Info(ctx context.Context) (haproxy.RuntimeInfo, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.pidReads++
-	if r.failInitialPID && r.pidReads == 1 {
-		return 0, fmt.Errorf("show info unavailable")
+	r.infoReads++
+	if r.failInitialInfo && r.infoReads <= 3 {
+		return haproxy.RuntimeInfo{}, fmt.Errorf("show info unavailable")
 	}
-	if r.pidReads > 1 && r.changeAtPoll > 0 && r.pidReads-1 >= r.changeAtPoll {
-		return 4243, nil
+	if r.failInitialInfo {
+		return haproxy.RuntimeInfo{PID: 4243, UptimeSec: r.postReloadUptime}, nil
 	}
-	return 4242, nil
+	if r.infoReads > 1 && r.changeAtPoll > 0 && r.infoReads-1 >= r.changeAtPoll {
+		return haproxy.RuntimeInfo{PID: 4243}, nil
+	}
+	return haproxy.RuntimeInfo{PID: 4242}, nil
 }
 
 func (r *renderWaitRouter) SetState(ctx context.Context, backend, server, state string) error {
@@ -98,20 +102,23 @@ func (r *renderWaitRouter) callCount() int {
 func (r *renderWaitRouter) runtimeCallCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.calls + r.pidReads
+	return r.calls + r.infoReads
 }
 
 type expiringWaitRouter struct {
-	mu    sync.Mutex
-	pids  int
-	calls map[string]int
+	mu        sync.Mutex
+	infoReads int
+	calls     map[string]int
 }
 
-func (r *expiringWaitRouter) PID(context.Context) (int, error) {
+func (r *expiringWaitRouter) Info(context.Context) (haproxy.RuntimeInfo, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.pids++
-	return 0, fmt.Errorf("show info unavailable")
+	r.infoReads++
+	if r.infoReads <= 3 {
+		return haproxy.RuntimeInfo{}, fmt.Errorf("show info unavailable")
+	}
+	return haproxy.RuntimeInfo{PID: 4243, UptimeSec: 0}, nil
 }
 
 func (r *expiringWaitRouter) Servers(ctx context.Context, backend string) (map[string]haproxy.ServerState, error) {

@@ -768,7 +768,7 @@ func TestRenderWaitsForWorkerPIDChange(t *testing.T) {
 	if _, err := h.gate.Render(context.Background(), deploy.RenderOptions{}); err != nil {
 		t.Fatalf("render after worker pid changed: %v", err)
 	}
-	if got := router.pidReads; got != 4 { // one pre-reload read, then three polls
+	if got := router.infoReads; got != 4 { // one pre-reload read, then three polls
 		t.Fatalf("show info calls = %d, want 4", got)
 	}
 	if got := router.callCount(); got != 3 {
@@ -794,13 +794,28 @@ func TestRenderTimesOutWhileOldWorkerAlreadyHasBackends(t *testing.T) {
 
 func TestRenderAcceptsBackendWhenOldPIDIsUnknown(t *testing.T) {
 	h := newHarness(t)
-	router := &renderWaitRouter{base: h.gate.Router, showAfter: 1, failInitialPID: true}
+	wait := config.Duration(time.Second)
+	h.cfg.HAProxy.ReloadWait = &wait
+	router := &renderWaitRouter{base: h.gate.Router, showAfter: 1, failInitialInfo: true, postReloadUptime: 0}
 	h.gate.Router = router
 	if _, err := h.gate.Render(context.Background(), deploy.RenderOptions{}); err != nil {
 		t.Fatalf("render with unknown old pid and present backends: %v", err)
 	}
-	if got := router.runtimeCallCount(); got != 2 { // failed pre-reload PID read plus one backend poll
-		t.Fatalf("runtime calls = %d, want 2", got)
+	if got := router.infoReads; got != 4 { // three failed reads, then one post-reload read
+		t.Fatalf("show info calls = %d, want 4", got)
+	}
+}
+
+func TestRenderRejectsOldWorkerWhenPIDIsUnknown(t *testing.T) {
+	h := newHarness(t)
+	wait := config.Duration(time.Second)
+	h.cfg.HAProxy.ReloadWait = &wait
+	router := &renderWaitRouter{base: h.gate.Router, showAfter: 1, failInitialInfo: true, postReloadUptime: 3600}
+	h.gate.Router = router
+	_, err := h.gate.Render(context.Background(), deploy.RenderOptions{})
+	want := "render: reloaded, but could not confirm a new HAProxy worker after 1s"
+	if err == nil || deploy.ExitCode(err) != deploy.CodeFailed || !strings.Contains(err.Error(), want) {
+		t.Fatalf("want unconfirmed-worker timeout, got %v", err)
 	}
 }
 

@@ -238,17 +238,19 @@ func TestRuntimeSetStateAndReadBack(t *testing.T) {
 	}
 }
 
-func TestRuntimePIDReadsFakeShowInfo(t *testing.T) {
+func TestRuntimeInfoReadsFakeShowInfo(t *testing.T) {
 	fake := haproxytest.New(t, map[string][]string{"bk_web": {"blue", "green"}})
 	r := haproxy.Runtime{Socket: fake.Path}
-	pid, err := r.PID(context.Background())
-	if err != nil || pid != 4242 {
-		t.Fatalf("Runtime.PID() = %d, %v; want 4242, nil", pid, err)
+	info, err := r.Info(context.Background())
+	if err != nil || info != (haproxy.RuntimeInfo{PID: 4242}) {
+		t.Fatalf("Runtime.Info() = %+v, %v; want pid 4242 and uptime 0", info, err)
 	}
 	fake.SetPID(9001)
-	pid, err = r.PID(context.Background())
-	if err != nil || pid != 9001 {
-		t.Fatalf("Runtime.PID() after SetPID = %d, %v; want 9001, nil", pid, err)
+	fake.SetUptimeSec(3600)
+	info, err = r.Info(context.Background())
+	want := haproxy.RuntimeInfo{PID: 9001, UptimeSec: 3600}
+	if err != nil || info != want {
+		t.Fatalf("Runtime.Info() after fake update = %+v, %v; want %+v", info, err, want)
 	}
 }
 
