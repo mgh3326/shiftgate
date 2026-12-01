@@ -2,7 +2,6 @@ package deploy
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -129,33 +128,6 @@ type binaryUnitStatus struct {
 }
 
 func (r *binaryRun) readUnit(ctx context.Context) (binaryUnitStatus, error) {
-	out, err := r.systemctlShow(ctx, "-p", "ActiveState", "-p", "MainPID")
-	if err != nil {
-		return binaryUnitStatus{}, err
-	}
-	return parseBinaryUnit(out)
-}
-
-func (r *binaryRun) readUnitInvocation(ctx context.Context) (string, error) {
-	// InvocationID identifies the service activation even when Linux reuses a PID.
-	out, err := r.systemctlShow(ctx, "-p", "InvocationID", "--all")
-	if err != nil {
-		return "", err
-	}
-	id, ok := strings.CutPrefix(strings.TrimSpace(out), "InvocationID=")
-	if !ok {
-		return "", errors.New("systemctl show did not return InvocationID")
-	}
-	if id == "" || id == "00000000000000000000000000000000" {
-		return "", nil
-	}
-	if decoded, err := hex.DecodeString(id); err != nil || len(decoded) != 16 {
-		return "", errors.New("systemctl show returned an invalid InvocationID")
-	}
-	return strings.ToLower(id), nil
-}
-
-func (r *binaryRun) systemctlShow(ctx context.Context, properties ...string) (string, error) {
 	systemctl := r.Systemctl
 	if systemctl == "" {
 		systemctl = "systemctl"
@@ -164,19 +136,18 @@ func (r *binaryRun) systemctlShow(ctx context.Context, properties ...string) (st
 	if r.bin.Unit.Scope == "user" {
 		args = append(args, "--user")
 	}
-	args = append(args, "show", r.bin.Unit.Name)
-	args = append(args, properties...)
+	args = append(args, "show", r.bin.Unit.Name, "-p", "ActiveState", "-p", "MainPID")
 	cmd := exec.CommandContext(ctx, systemctl, args...)
 	cmd.WaitDelay = time.Second
 	var out versionOutput
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("systemctl show: %w", err)
+		return binaryUnitStatus{}, fmt.Errorf("systemctl show: %w", err)
 	}
 	if out.truncated {
-		return "", errors.New("systemctl show output exceeded 64 KiB")
+		return binaryUnitStatus{}, errors.New("systemctl show output exceeded 64 KiB")
 	}
-	return out.text.String(), nil
+	return parseBinaryUnit(out.text.String())
 }
 
 func parseBinaryUnit(output string) (binaryUnitStatus, error) {

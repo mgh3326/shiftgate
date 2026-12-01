@@ -386,7 +386,10 @@ that Shiftgate can use for rollback. Shiftgate pins the unit's MainPID before ru
 and an interval of at least 1s.
 Throughout that window the unit must stay active with the pinned PID and
 each health check must pass. A restart or verification failure rolls back to
-the previous binary and verifies it.
+the previous binary and verifies it. If a crash leaves the rollback restart
+without a saved success, `recover` repeats the restart with the same `{op_id}`
+before verifying the unit. Restart wrappers can use that ID to deduplicate
+additional side effects.
 
 Run `hooks.preflight` as a list of argv before staging. The `hooks.gate`
 command runs under the host lock before staging and again before switching.

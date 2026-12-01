@@ -200,23 +200,12 @@ func (r *binaryRun) resumeRollback(ctx context.Context, p *state.BinaryIntent) e
 			return r.recoveryError("unit missing for rollback restart")
 		}
 		r.checkpoint(checkpointRollbackRestart)
-		invocation, err := r.readUnitInvocation(ctx)
-		if err != nil {
+		if err := r.restartUnit(ctx, p, "rollback"); err != nil {
 			return r.rollbackFailure(ctx, p, err)
 		}
-		alreadyRestarted := p.RestartInvocation != nil && invocation != "" && invocation != *p.RestartInvocation
-		if !alreadyRestarted {
-			p.RestartInvocation = &invocation
-			if err := r.saveIntent(p); err != nil {
-				return err
-			}
-			if err := r.restartUnit(ctx, p, "rollback"); err != nil {
-				// A reported failure must be retried even if it changed the invocation.
-				p.RestartInvocation = nil
-				return r.rollbackFailure(ctx, p, err)
-			}
-			r.checkpoint(checkpointRollbackRestarted)
-		}
+		r.checkpoint(checkpointRollbackRestarted)
+		// The health step journals success of the entire command. If a
+		// crash leaves restart pending, replay it with the same op_id.
 		p.RollbackStep = "health"
 		if err := r.saveIntent(p); err != nil {
 			return err

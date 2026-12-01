@@ -41,6 +41,7 @@ if [ "$(cat "$dir/scope")" = user ]; then
 	shift
 fi
 if [ "$*" = "show tool.service -p InvocationID --all" ]; then
+	if [ -f "$dir/no-invocation-id" ]; then exit 0; fi
 	printf 'InvocationID=%%032x\n' "$(cat "$dir/invocation")"
 	exit
 fi
@@ -87,9 +88,7 @@ case "$name" in
 		esac
 		if [ -f "$dir/restart-$phase" ]; then exit "$(cat "$dir/restart-$phase")"; fi
 		echo "$(( $(cat "$dir/invocation") + 1 ))" > "$dir/invocation"
-		if [ ! -f "$dir/reuse-pid" ]; then
-			echo "$(( $(cat "$dir/pid") + 1 ))" > "$dir/pid"
-		fi
+		echo "$(( $(cat "$dir/pid") + 1 ))" > "$dir/pid"
 		if [ -f "$dir/delay-pid" ]; then touch "$dir/pid-not-yet"; fi ;;
 	ready)
 		[ "$1" = tool.service ]
@@ -338,18 +337,59 @@ func TestBinaryUnitRecoverGateRefusal(t *testing.T) {
 	}
 }
 
-func TestBinaryUnitRecoverCompletedRollbackRestart(t *testing.T) {
+func TestBinaryUnitRecoverUnconfirmedRollbackRestart(t *testing.T) {
+	t.Parallel()
 	u := newUnitFixture(t)
 	u.flag("ready-forward", "9")
-	u.flag("reuse-pid", "")
+	u.enableHealth()
 	crashBinaryAt(t, u.releaseFixture, checkpointRollbackRestarted)
-	if u.read(filepath.Join(u.dir, "pid")) != "400" || strings.TrimSpace(u.read(filepath.Join(u.dir, "invocation"))) != "402" {
-		t.Fatal("fixture must preserve the PID while changing the service invocation")
+	p := u.state().Pending
+	if p == nil || p.RollbackStep != "restart" {
+		t.Fatalf("pending = %+v, want unconfirmed restart", p)
 	}
 	u.follow(3, "", "")
 	if _, err := u.gate.RecoverBinary(t.Context(), "tool"); ExitCode(err) != 1 {
 		t.Fatalf("recover: %v", err)
 	}
+	u.assertInstalled("v1.0.0")
+	id := u.assertUnitRecord("failure", "9", "ready")
+	if id != p.OpID {
+		t.Fatalf("record op ID %s, want %s", id, p.OpID)
+	}
+	u.assertHooks(id, "preflight/forward", "gate/forward", "gate/forward", "restart/forward",
+		"ready/forward", "restart/rollback", "restart/rollback", "ready/rollback")
+	if calls := u.read(u.calls); strings.Count(calls, "checked|rollback|403\n") < 2 {
+		t.Fatalf("rollback window did not pass on the restarted unit: %s", calls)
+	}
+}
+
+func TestBinaryUnitRecoverUnconfirmedRestartFailure(t *testing.T) {
+	u := newUnitFixture(t)
+	u.flag("ready-forward", "9")
+	crashBinaryAt(t, u.releaseFixture, checkpointRollbackRestarted)
+	p := u.state().Pending
+	if p == nil || p.RollbackStep != "restart" {
+		t.Fatalf("pending = %+v, want unconfirmed restart", p)
+	}
+	// A changed service invocation is compatible with a wrapper that
+	// stopped before its remaining work finished.
+	u.flag("restart-rollback", "8")
+	if _, err := u.gate.RecoverBinary(t.Context(), "tool"); ExitCode(err) != 3 {
+		t.Fatalf("recover with failed restart wrapper = %v (exit %d), want 3", err, ExitCode(err))
+	}
+	if pending := u.state().Pending; pending == nil || pending.RollbackStep != "restart" || pending.OpID != p.OpID {
+		t.Fatalf("pending after failed restart = %+v", pending)
+	}
+	id := u.assertUnitRecord("failure", "rollback_restart", "restart")
+	u.assertHooks(id, "preflight/forward", "gate/forward", "gate/forward", "restart/forward",
+		"ready/forward", "restart/rollback", "restart/rollback")
+}
+
+func TestBinaryUnitRollbackWithoutInvocationID(t *testing.T) {
+	u := newUnitFixture(t)
+	u.flag("no-invocation-id", "")
+	u.flag("ready-forward", "9")
+	u.follow(1, "", "")
 	u.assertInstalled("v1.0.0")
 	id := u.assertUnitRecord("failure", "9", "ready")
 	u.assertHooks(id, "preflight/forward", "gate/forward", "gate/forward", "restart/forward",
