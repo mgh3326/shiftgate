@@ -229,7 +229,7 @@ settle what a partial side effect leaves. Each slice below names its rows of
 table 2 and table 6 in its brief.
 
 - **7697a: resolve, verify, place, intent, hold, record. No restart.**
-  Steps 0-7, 11, R; `hold`/`unhold` for binaries and containers; `status`.
+  Steps 0-7, the switch of step 8 without stop/start (all shiftgate's own binary needs), 11, R; `hold`/`unhold` for binaries and containers; `status`.
   Tracer: shiftgate's own binary into a temp `file:` layout in tests, with a
   fake GitHub web and API server. Grade A+, T3.
 - **7697b: restart, health window, automatic rollback, `preflight` and `gate` hooks.**
