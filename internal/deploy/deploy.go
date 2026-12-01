@@ -85,8 +85,11 @@ type Gate struct {
 	Registry Resolver
 	// GitHubBaseURL defaults to https://api.github.com.
 	GitHubBaseURL string
-	Log           io.Writer
-	Now           func() time.Time
+	// GitHubWebBaseURL defaults to https://github.com.
+	GitHubWebBaseURL string
+	binaryCheckpoint func(binaryCheckpoint)
+	Log              io.Writer
+	Now              func() time.Time
 
 	// Poll is the runtime-API read-back interval (default 250ms).
 	Poll time.Duration

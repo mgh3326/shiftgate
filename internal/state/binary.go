@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"time"
+
+	"github.com/mgh3326/shiftgate/internal/config"
 )
 
 type ManualHold struct {
@@ -106,6 +108,12 @@ func (st Store) LoadBinary(name string) (*BinaryState, error) {
 	}
 	if s.Kind != "binary" {
 		return nil, fmt.Errorf("state %s: kind %q is not a binary", path, s.Kind)
+	}
+	if s.Pending != nil && string(s.Pending.Record) == "null" {
+		s.Pending.Record = nil
+	}
+	if s.InstalledTag != "" && !config.ValidReleaseTag(s.InstalledTag) {
+		return nil, fmt.Errorf("state %s: invalid installed tag %q", path, s.InstalledTag)
 	}
 	return &s, nil
 }
