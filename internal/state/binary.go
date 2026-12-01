@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/mgh3326/shiftgate/internal/config"
@@ -66,6 +67,9 @@ type BinaryIntent struct {
 	Tag            string       `json:"tag"`
 	Phase          BinaryPhase  `json:"phase"`
 	InstallPath    string       `json:"install_path"`
+	Target         string       `json:"target,omitempty"`
+	LinkWork       *BinaryWork  `json:"link_work,omitempty"`
+	LinkWorkTarget string       `json:"link_work_target,omitempty"`
 	CreatedTarget  bool         `json:"created_target"`
 	Staged         *BinaryWork  `json:"staged,omitempty"`
 	StagedComplete bool         `json:"staged_complete"`
@@ -97,6 +101,7 @@ type BinaryOp struct {
 
 type BinaryState struct {
 	Kind            string          `json:"kind"`
+	InstalledTarget string          `json:"installed_target,omitempty"`
 	InstalledTag    string          `json:"installed_tag"`
 	InstalledAsset  *string         `json:"installed_asset"`
 	InstalledSHA256 string          `json:"installed_sha256"`
@@ -118,6 +123,12 @@ func (s *BinaryState) Installed(path string) *BinaryRelease {
 
 func (s *BinaryState) Previous() *BinaryRelease {
 	for _, kept := range s.Kept {
+		if s.InstalledTarget != "" {
+			if filepath.Base(kept.Path) != s.InstalledTarget {
+				return &kept
+			}
+			continue
+		}
 		if kept.Tag != s.InstalledTag || kept.SHA256 != s.InstalledSHA256 {
 			return &kept
 		}

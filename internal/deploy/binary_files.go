@@ -265,7 +265,7 @@ func binaryWorkPath(p *state.BinaryIntent, kind string) string {
 }
 
 func (r *binaryRun) openInstallDir() error {
-	if err := config.ValidateBinaryFile(r.path); err != nil {
+	if err := r.bin.Layout.Validate(); err != nil {
 		return fmt.Errorf("%w: %v", errInstallDirChanged, err)
 	}
 	opener := r.binaryOpenDir
@@ -281,7 +281,7 @@ func (r *binaryRun) openInstallDir() error {
 }
 
 func (r *binaryRun) checkInstallDir() error {
-	if err := config.ValidateBinaryFile(r.path); err != nil {
+	if err := r.bin.Layout.Validate(); err != nil {
 		return fmt.Errorf("%w: %v", errInstallDirChanged, err)
 	}
 	before, err := r.root.Stat()

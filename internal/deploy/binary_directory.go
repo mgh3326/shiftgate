@@ -16,6 +16,10 @@ type installDirectory interface {
 	Stat() (os.FileInfo, error)
 	OpenFile(name string, flags int, mode uint32) (*os.File, error)
 	Inode(name string) (state.BinaryInode, bool, error)
+	ReferencedInode(name string) (state.BinaryInode, error)
+	ReadDir(n int) ([]os.DirEntry, error)
+	Readlink(name string) (string, error)
+	Symlink(target, name string) error
 	Rename(from, to string) error
 	Publish(from, to string) error
 	Remove(name string) error
@@ -44,11 +48,37 @@ func (d unixInstallDirectory) OpenFile(name string, flags int, mode uint32) (*os
 }
 
 func (d unixInstallDirectory) Inode(name string) (state.BinaryInode, bool, error) {
+	return d.inode(name, unix.AT_SYMLINK_NOFOLLOW)
+}
+
+func (d unixInstallDirectory) ReferencedInode(name string) (state.BinaryInode, error) {
+	inode, _, err := d.inode(name, 0)
+	return inode, err
+}
+
+func (d unixInstallDirectory) inode(name string, flags int) (state.BinaryInode, bool, error) {
 	var stat unix.Stat_t
-	if err := unix.Fstatat(int(d.Fd()), name, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := unix.Fstatat(int(d.Fd()), name, &stat, flags); err != nil {
 		return state.BinaryInode{}, false, &os.PathError{Op: "fstatat", Path: name, Err: err}
 	}
 	return state.BinaryInode{Dev: uint64(stat.Dev), Ino: uint64(stat.Ino)}, stat.Mode&unix.S_IFMT == unix.S_IFREG, nil
+}
+
+func (d unixInstallDirectory) Readlink(name string) (string, error) {
+	// A supported target fits in a single path. A full result is truncated.
+	buf := make([]byte, 4096)
+	n, err := unix.Readlinkat(int(d.Fd()), name, buf)
+	if err != nil {
+		return "", &os.PathError{Op: "readlinkat", Path: name, Err: err}
+	}
+	if n == len(buf) {
+		return "", fmt.Errorf("link target for %q is too long", name)
+	}
+	return string(buf[:n]), nil
+}
+
+func (d unixInstallDirectory) Symlink(target, name string) error {
+	return unix.Symlinkat(target, int(d.Fd()), name)
 }
 
 func (d unixInstallDirectory) Rename(from, to string) error {

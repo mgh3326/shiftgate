@@ -69,7 +69,7 @@ func (g *Gate) beginBinary(name string) (*binaryRun, *state.Lock, error) {
 		_ = lock.Unlock()
 		return nil, nil, fail(CodeFailed, "%v", err)
 	}
-	return &binaryRun{Gate: g, bin: bin, cur: cur, path: bin.Layout.File, lock: lock}, lock, nil
+	return &binaryRun{Gate: g, bin: bin, cur: cur, path: bin.Layout.Path(), lock: lock}, lock, nil
 }
 
 func (r *binaryRun) save() error { return r.Store.SaveBinary(r.bin.Name, r.cur) }
@@ -85,18 +85,38 @@ func (r *binaryRun) checkpoint(point binaryCheckpoint) {
 }
 
 func (r *binaryRun) adopt(ctx context.Context) error {
-	path := r.path
 	if r.cur.InstalledTag != "" {
 		return nil
 	}
-	sum, err := binaryDigest(path)
+	path := r.path
+	digest := binaryDigest
+	var target string
+	if r.bin.Layout.Symlink != nil {
+		if err := r.openInstallDir(); err != nil {
+			return err
+		}
+		defer r.root.Close()
+		defer func() { r.root = nil }()
+		var err error
+		target, err = r.linkTarget()
+		if err != nil || target == "" {
+			return err
+		}
+		path = r.targetPath(target)
+		digest = (binaryFiles{path: r.path, dir: r.root}).digest
+	}
+	sum, err := digest(path)
 	if err != nil || sum == "" {
+		if err == nil && target != "" {
+			return fmt.Errorf("installed symlink target %q is missing", path)
+		}
 		return err
 	}
 	tag, err := r.version(ctx, state.BinaryRelease{Path: path}, "", "forward", "")
 	if err != nil || tag == "" {
-		return fmt.Errorf("cannot identify the installed version of %s", r.bin.Layout.File)
+		return fmt.Errorf("cannot identify the installed version of %s", path)
 	}
+	r.cur.InstalledTarget = target
 	r.cur.Install(state.BinaryRelease{Tag: tag, SHA256: sum})
 	return r.save()
 }
@@ -252,8 +272,8 @@ func (r *binaryRun) runBinary(ctx context.Context, op, tag string) (*BinaryResul
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.bin.Timeout.D())
 	defer cancel()
-	if (op == "follow" || r.bin.Unit != nil) && r.cur.InstalledTag != "" {
-		if err := verifyInstalledBinary(r.path, r.cur.InstalledSHA256); err != nil {
+	if (op == "follow" || r.bin.Unit != nil || r.bin.Layout.Symlink != nil) && r.cur.InstalledTag != "" {
+		if err := r.verifyInstalled(ctx); err != nil {
 			return nil, fail(CodeFailed, "%s: drift: %v", name, err)
 		}
 	}
@@ -306,7 +326,21 @@ func (r *binaryRun) runBinary(ctx context.Context, op, tag string) (*BinaryResul
 	p := &state.BinaryIntent{OpID: state.NewOpID(), Op: op, Tag: candidate.Tag, Candidate: candidate, InstallPath: path}
 	if prev := r.cur.Installed(path); prev != nil {
 		prev.Path = keptBinaryPath(path, prev.Tag, prev.SHA256)
+		if r.bin.Layout.Symlink != nil {
+			prev.Path = r.targetPath(r.cur.InstalledTarget)
+		}
 		p.Previous = prev
+	}
+	if layout := r.bin.Layout.Symlink; layout != nil {
+		if op == "rollback" {
+			p.Target = filepath.Base(candidate.Path)
+		} else {
+			p.Target = layout.Render(candidate.Tag, *candidate.Commit)
+		}
+		if !config.ValidBinaryBasename(p.Target) || p.Target == layout.Link {
+			r.removeDownload(p)
+			return nil, fail(CodeFailed, "%s: invalid rendered target %q", name, p.Target)
+		}
 	}
 	if op != "rollback" {
 		if err := r.checkVersion(ctx, p, candidate.Path); err != nil {
@@ -359,10 +393,18 @@ func (r *binaryRun) install(ctx context.Context, p *state.BinaryIntent) (*Binary
 	if err := r.checkInstallDir(); err != nil {
 		return nil, r.finishFailure(ctx, p, "stage_failed", "7", "staging", err)
 	}
-	files, err := openBinaryFiles(ctx, f.path, r.root)
+	activationPath := f.path
+	if p.Target != "" {
+		activationPath = r.targetPath(p.Target)
+	}
+	files, err := openBinaryFiles(ctx, activationPath, r.root)
 	if err == nil {
 		f = files
-		err = r.stage(ctx, f, p)
+		if p.Target != "" {
+			err = r.stageSymlink(ctx, f, p)
+		} else {
+			err = r.stage(ctx, f, p)
+		}
 	}
 	if err != nil {
 		return nil, r.finishFailure(ctx, p, "stage_failed", "7", "staging", err)
@@ -376,7 +418,12 @@ func (r *binaryRun) install(ctx context.Context, p *state.BinaryIntent) (*Binary
 	if err := r.checkInstallDir(); err != nil {
 		return nil, r.finishFailure(ctx, p, "start_failed", "8", "switch", err)
 	}
-	switched, err := r.activate(ctx, f, p.Candidate.SHA256, p)
+	var switched bool
+	if p.Target != "" {
+		switched, err = r.switchLink(ctx, f, p, p.Candidate.SHA256)
+	} else {
+		switched, err = r.activate(ctx, f, p.Candidate.SHA256, p)
+	}
 	var refusal binaryGateRefusal
 	if errors.As(err, &refusal) {
 		p.GateExitCode = int(refusal)
@@ -424,6 +471,7 @@ func (r *binaryRun) install(ctx context.Context, p *state.BinaryIntent) (*Binary
 	if hold := r.cur.Hold; p.Op == "deploy" && hold != nil && hold.Tag == p.Tag {
 		r.cur.Hold = nil
 	}
+	r.cur.InstalledTarget = p.Target
 	r.cur.Install(p.Candidate)
 	r.cur.Gate = nil
 	p.Phase = state.BinaryFinalizing
@@ -527,6 +575,10 @@ func (r *binaryRun) rememberBackup(p *state.BinaryIntent) {
 }
 
 func (r *binaryRun) prune(ctx context.Context) {
+	if r.bin.Layout.Symlink != nil {
+		r.pruneSymlink()
+		return
+	}
 	if len(r.cur.Kept) == 0 {
 		return
 	}
@@ -645,6 +697,14 @@ func (r *binaryRun) removeDownload(p *state.BinaryIntent) {
 }
 
 func (r *binaryRun) finish(ctx context.Context, p *state.BinaryIntent) error {
+	if p.Target != "" && r.root != nil {
+		if err := r.cleanLinkWork(p); err != nil {
+			return r.recoveryError("remove operation link: %v", err)
+		}
+		if err := r.cleanSymlinkTarget(p); err != nil {
+			return r.recoveryError("remove staged target: %v", err)
+		}
+	}
 	for _, work := range []*state.BinaryWork{p.Staged, p.BackupWork} {
 		if err := r.removeOwnedWork(work); err != nil {
 			return r.recoveryError("remove operation files: %v", err)
