@@ -2,6 +2,8 @@ package deploy
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -63,7 +65,10 @@ func TestRetryContainerSkipsEveryHashForOpenIntent(t *testing.T) {
 		Cfg:   &config.File{Record: &config.Record{Command: []string{hook, output}, Timeout: &timeout}, Services: []*config.Service{{Name: "web"}}},
 		Store: state.Store{Dir: root},
 	}
-	g.retryContainerRecords(context.Background(), "web", "open")
+	if err := g.Store.Save(&state.State{Service: "web", Pending: &state.Intent{OpID: "open"}}); err != nil {
+		t.Fatal(err)
+	}
+	g.retryServiceRecords(context.Background(), &config.Service{Name: "web"})
 	delivered, err := os.ReadFile(output)
 	if err != nil || string(delivered) != fmt.Sprint(files["older.33333333.json"], "\n") {
 		t.Fatalf("retry delivered %q, %v; want only the other op payload", delivered, err)
@@ -75,5 +80,53 @@ func TestRetryContainerSkipsEveryHashForOpenIntent(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "older.33333333.json")); !os.IsNotExist(err) {
 		t.Fatalf("other op payload was not removed after delivery: %v", err)
+	}
+}
+
+func TestDeliverRecordReusesIdenticalLegacyPayload(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "tool", "records")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte(`{"source":"queued"}`)
+	legacy := filepath.Join(dir, "open.json")
+	if err := os.WriteFile(legacy, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	timeout := config.Duration(time.Second)
+	g := &Gate{
+		Cfg:   &config.File{Record: &config.Record{Command: []string{"/bin/cat"}, Timeout: &timeout}},
+		Store: state.Store{Dir: root},
+	}
+	if err := g.deliverOrKeepRecord(context.Background(), "tool", "open", payload); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+		t.Fatalf("identical legacy payload remains after delivery: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("record files after delivery = %v, %v", entries, err)
+	}
+}
+
+func TestRecordPathFallsBackToFullDigestOnShortCollision(t *testing.T) {
+	dir := t.TempDir()
+	const opID = "same-op"
+	payload := []byte(`{"source":"new payload"}`)
+	sum := sha256.Sum256(payload)
+	digest := hex.EncodeToString(sum[:])
+	short := filepath.Join(dir, opID+"."+digest[:8]+".json")
+	if err := os.WriteFile(short, []byte(`{"source":"different payload"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path, err := recordPath(dir, opID, payload)
+	want := filepath.Join(dir, opID+"."+digest+".json")
+	if err != nil || path != want {
+		t.Fatalf("record path = %q, %v; want collision-safe path %q", path, err, want)
+	}
+	if !isPendingRecord(filepath.Base(path), opID) {
+		t.Fatalf("retry does not recognize collision-safe filename %q as op %s", filepath.Base(path), opID)
 	}
 }

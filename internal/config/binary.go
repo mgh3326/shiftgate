@@ -54,38 +54,54 @@ func (b *Binary) UnmarshalYAML(n *yaml.Node) error {
 	if n.Kind == yaml.MappingNode {
 		for i := 0; i < len(n.Content); i += 2 {
 			key := n.Content[i]
-			switch key.Value {
-			case "name", "record", "github", "asset", "require_status", "recheck", "version", "keep", "timeout":
-			case "layout":
-				layout := n.Content[i+1]
-				for layout.Kind == yaml.AliasNode {
-					layout = layout.Alias
-				}
-				if layout.Kind != yaml.MappingNode {
-					continue
-				}
-				for j := 0; j < len(layout.Content); j += 2 {
-					k := layout.Content[j]
-					switch k.Value {
-					case "file":
-					case "symlink":
-						return fmt.Errorf("line %d: layout.symlink is not supported yet", k.Line)
-					default:
-						return fmt.Errorf("line %d: unknown binary layout key %q", k.Line, k.Value)
-					}
-				}
-			case "unit", "restart", "stop", "start", "hooks", "health_window":
-				return fmt.Errorf("line %d: %s is not supported yet", key.Line, key.Value)
-			default:
-				return fmt.Errorf("line %d: unknown binary key %q", key.Line, key.Value)
+			if err := validateBinaryKey(key.Value, n.Content[i+1]); err != nil {
+				return err
 			}
 		}
 	}
-	if err := validateRecordSettingNode(n); err != nil {
-		return err
-	}
 	type decoded Binary
 	return n.Decode((*decoded)(b))
+}
+
+func validateBinaryKey(name string, value *yaml.Node) error {
+	switch name {
+	case "name", "record", "github", "asset", "require_status", "recheck", "version", "keep", "timeout":
+		return nil
+	case "<<":
+		var fields map[string]yaml.Node
+		if err := value.Decode(&fields); err != nil {
+			return err
+		}
+		for key, field := range fields {
+			if err := validateBinaryKey(key, &field); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "layout":
+		layout := value
+		for layout.Kind == yaml.AliasNode {
+			layout = layout.Alias
+		}
+		if layout.Kind != yaml.MappingNode {
+			return nil
+		}
+		for i := 0; i < len(layout.Content); i += 2 {
+			key := layout.Content[i]
+			switch key.Value {
+			case "file":
+			case "symlink":
+				return fmt.Errorf("line %d: layout.symlink is not supported yet", key.Line)
+			default:
+				return fmt.Errorf("line %d: unknown binary layout key %q", key.Line, key.Value)
+			}
+		}
+		return nil
+	case "unit", "restart", "stop", "start", "hooks", "health_window":
+		return fmt.Errorf("line %d: %s is not supported yet", value.Line, name)
+	default:
+		return fmt.Errorf("line %d: unknown binary key %q", value.Line, name)
+	}
 }
 
 func (b *Binary) defaults() {

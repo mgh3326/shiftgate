@@ -241,6 +241,15 @@ func TestRecordOptOutConfig(t *testing.T) {
 	if err != nil || len(f.Binaries) != 1 || !bool(f.Binaries[0].Record) {
 		t.Fatalf("binary record: off = %+v, %v", f, err)
 	}
+	mergedBinary := strings.Replace(string(binaryConfig(t, "off")), "    record: off", "    <<: {record: off}", 1)
+	f, err = config.Parse([]byte(mergedBinary))
+	if err != nil || len(f.Binaries) != 1 || !bool(f.Binaries[0].Record) {
+		t.Fatalf("merged binary record: off = %+v, %v", f, err)
+	}
+	mergedNullBinary := strings.Replace(string(binaryConfig(t, "~")), "    record: ~", "    <<: {record: ~}", 1)
+	if _, err := config.Parse([]byte(mergedNullBinary)); err == nil || !strings.Contains(err.Error(), "record must be the literal value off") {
+		t.Fatalf("merged binary record: null error = %v", err)
+	}
 }
 
 func TestRecordOptOutAliasesAndMerges(t *testing.T) {
@@ -283,6 +292,37 @@ func TestRecordOptOutAliasesAndMerges(t *testing.T) {
 			}
 			if err != nil || len(got.Services) != 2 || !bool(got.Services[0].Record) || !bool(got.Services[1].Record) {
 				t.Fatalf("merged record %s = %+v, %v", tc.setting, got, err)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name, record string
+		wantErr      bool
+	}{
+		{"off", "off", false},
+		{"null", "~", true},
+	} {
+		t.Run("root merge/"+tc.name, func(t *testing.T) {
+			yaml := `<<: &root-settings
+  services:
+    - name: web
+      record: ` + tc.record + `
+      image: ghcr.io/example/web
+      binds: ["127.0.0.1:8080"]
+      ports: {blue: 18080, green: 18081}
+      health: {http: /healthz}
+haproxy: {allowed_binds: ["127.0.0.1", "192.0.2.10"]}
+`
+			got, err := config.Parse([]byte(yaml))
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "record must be the literal value off") {
+					t.Fatalf("root-merged record %s error = %v", tc.record, err)
+				}
+				return
+			}
+			if err != nil || len(got.Services) != 1 || !bool(got.Services[0].Record) {
+				t.Fatalf("root-merged record %s = %+v, %v", tc.record, got, err)
 			}
 		})
 	}

@@ -93,16 +93,12 @@ func (s *RecordSetting) UnmarshalYAML(n *yaml.Node) error {
 	return nil
 }
 
-func validateRecordSettingNode(n *yaml.Node) error {
-	var fields map[string]yaml.Node
-	if err := n.Decode(&fields); err != nil {
-		return err
+func validateRecordSettingOverride(n *yaml.Node) error {
+	if n == nil || n.IsZero() {
+		return nil
 	}
-	if record, ok := fields["record"]; ok {
-		var setting RecordSetting
-		return setting.UnmarshalYAML(&record)
-	}
-	return nil
+	var setting RecordSetting
+	return setting.UnmarshalYAML(n)
 }
 
 // LogOptions bounds the json-file logs of every container shiftgate runs.
@@ -290,7 +286,7 @@ func Parse(b []byte) (*File, error) {
 	if err := yaml.Unmarshal(b, &doc); err != nil {
 		return nil, fmt.Errorf("services.yaml: %w", err)
 	}
-	if err := validateNullServiceRecordOverrides(&doc); err != nil {
+	if err := validateRecordSettingOverrides(&doc); err != nil {
 		return nil, fmt.Errorf("services.yaml: %w", err)
 	}
 	var f File
@@ -344,33 +340,28 @@ func (f *File) readFollowStatusKeys(doc *yaml.Node) error {
 	return nil
 }
 
-// yaml.v3 skips UnmarshalYAML for null nodes, so explicitly pass an effective
-// service record null to RecordSetting after merge-key resolution.
-func validateNullServiceRecordOverrides(doc *yaml.Node) error {
-	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
-		return nil
+// yaml.v3 skips UnmarshalYAML for null nodes, so decode only the effective
+// override fields and pass their nodes to RecordSetting after alias/merge resolution.
+func validateRecordSettingOverrides(doc *yaml.Node) error {
+	var overrides struct {
+		Services []struct {
+			Record yaml.Node `yaml:"record"`
+		} `yaml:"services"`
+		Binaries []struct {
+			Record yaml.Node `yaml:"record"`
+		} `yaml:"binaries"`
 	}
-	root := doc.Content[0]
-	for i := 0; i+1 < len(root.Content); i += 2 {
-		if root.Content[i].Value != "services" || root.Content[i+1].Kind != yaml.SequenceNode {
-			continue
+	if err := doc.Decode(&overrides); err != nil {
+		return err
+	}
+	for i := range overrides.Services {
+		if err := validateRecordSettingOverride(&overrides.Services[i].Record); err != nil {
+			return err
 		}
-		for _, service := range root.Content[i+1].Content {
-			var fields map[string]yaml.Node
-			if err := service.Decode(&fields); err != nil {
-				return err
-			}
-			record, ok := fields["record"]
-			if !ok {
-				continue
-			}
-			for record.Kind == yaml.AliasNode {
-				record = *record.Alias
-			}
-			if record.ShortTag() == "!!null" {
-				var setting RecordSetting
-				return setting.UnmarshalYAML(&record)
-			}
+	}
+	for i := range overrides.Binaries {
+		if err := validateRecordSettingOverride(&overrides.Binaries[i].Record); err != nil {
+			return err
 		}
 	}
 	return nil
