@@ -61,6 +61,16 @@ const (
 	BinaryRollingBack        BinaryPhase = "rolling_back"
 )
 
+// BinaryStop journals the forward stop of a unit that has stop and start
+// commands. "stopping" is saved before the stop command runs; "stopped" once
+// it returned 0 and the unit was inactive. Both mean the service may be down.
+type BinaryStop string
+
+const (
+	BinaryStopping BinaryStop = "stopping"
+	BinaryStopped  BinaryStop = "stopped"
+)
+
 type BinaryIntent struct {
 	OpID           string       `json:"op_id"`
 	Op             string       `json:"op"`
@@ -89,6 +99,15 @@ type BinaryIntent struct {
 
 	// The failed step can differ from the next step that recover runs.
 	RollbackFailedStep string `json:"rollback_failed_step,omitempty"`
+
+	// Stop and BeforeStartDone belong to units with stop and start commands.
+	// BeforeStartDone counts the before_start hooks of the current direction
+	// (forward, then rollback) that returned 0; a replay resumes after them.
+	Stop            BinaryStop `json:"stop,omitempty"`
+	BeforeStartDone int        `json:"before_start_done,omitempty"`
+	// NoHold marks an attempt whose failure is not the release's (the install
+	// directory changed, or a foreign file was in the way): it sets no hold.
+	NoHold bool `json:"no_hold,omitempty"`
 }
 
 type BinaryOp struct {

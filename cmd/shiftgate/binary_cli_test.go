@@ -95,6 +95,36 @@ func TestCLIBinaryUnitConfigRefusals(t *testing.T) {
 	}
 }
 
+func TestCLIBinaryStopStartConfig(t *testing.T) {
+	const unit = "    unit: {name: tool.service, scope: user}\n"
+	const stop = "    stop: [/usr/bin/true]\n"
+	const start = "    start: [/usr/bin/true]\n"
+	const restart = "    restart: [/usr/bin/true]\n"
+	for _, tc := range []struct{ name, extra, message string }{
+		{"stop without start", unit + stop, "stop and start come together"},
+		{"start without stop", unit + start, "stop and start come together"},
+		{"stop together with restart", unit + stop + start + restart, "stop and start exclude restart"},
+		{"before_start without stop", unit + restart + "    hooks: {before_start: [[/usr/bin/true]]}\n", "hooks.before_start requires stop and start"},
+		{"stop without unit", stop + start, "require unit"},
+		{"relative stop", unit + "    stop: [systemctl]\n" + start, "stop must start with an absolute path"},
+		{"relative before_start", unit + stop + start + "    hooks: {before_start: [[hook.sh]]}\n", "hooks.before_start[0] must start with an absolute path"},
+		{"pid in before_start", unit + stop + start + "    hooks: {before_start: [[/usr/bin/true, '{pid}']]}\n", "placeholder {pid}"},
+		{"unit in start", unit + stop + "    start: [/usr/bin/true, '{unit}']\n", "placeholder {unit}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if code, out := binaryCLI(t, binaryEntry+tc.extra).run("follow", "tool"); code != 78 || !strings.Contains(out, tc.message) {
+				t.Fatalf("code=%d output=%q, want 78 and %q", code, out, tc.message)
+			}
+		})
+	}
+	t.Run("accepted", func(t *testing.T) {
+		hooks := "    hooks: {before_start: [[/usr/bin/true, '{tag}', '{op_id}', '{phase}']]}\n"
+		if code, out := binaryCLI(t, binaryEntry+unit+stop+start+hooks).run("status", "--json"); code != 0 {
+			t.Fatalf("stop, start and before_start refused: exit %d, %s", code, out)
+		}
+	})
+}
+
 func TestCLIBinaryCommands(t *testing.T) {
 	c := binaryCLI(t, binaryEntry)
 	for _, tc := range []struct {
