@@ -238,6 +238,20 @@ func TestRuntimeSetStateAndReadBack(t *testing.T) {
 	}
 }
 
+func TestRuntimePIDReadsFakeShowInfo(t *testing.T) {
+	fake := haproxytest.New(t, map[string][]string{"bk_web": {"blue", "green"}})
+	r := haproxy.Runtime{Socket: fake.Path}
+	pid, err := r.PID(context.Background())
+	if err != nil || pid != 4242 {
+		t.Fatalf("Runtime.PID() = %d, %v; want 4242, nil", pid, err)
+	}
+	fake.SetPID(9001)
+	pid, err = r.PID(context.Background())
+	if err != nil || pid != 9001 {
+		t.Fatalf("Runtime.PID() after SetPID = %d, %v; want 9001, nil", pid, err)
+	}
+}
+
 func TestParseRealServersStateAnswer(t *testing.T) {
 	// Shape of HAProxy 2.8 `show servers state bk_web` (columns trimmed).
 	out := "1\n# be_id be_name srv_id srv_name srv_addr srv_op_state srv_admin_state srv_uweight srv_iweight srv_time_since_last_change srv_check_status srv_check_result srv_check_health srv_check_state srv_agent_state bk_f_forced_id srv_f_forced_id srv_fqdn srv_port srvrecord srv_use_ssl srv_check_port srv_check_addr srv_agent_addr srv_agent_port\n" +

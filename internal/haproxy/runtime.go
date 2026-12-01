@@ -102,6 +102,35 @@ func (r Runtime) Command(ctx context.Context, line string) (string, error) {
 	return string(out), nil
 }
 
+// PID reports the process serving the runtime socket, as reported by
+// `show info`. A reload wait compares it before and after the reload.
+func (r Runtime) PID(ctx context.Context) (int, error) {
+	out, err := r.Command(ctx, "show info")
+	if err != nil {
+		return 0, err
+	}
+	return parseInfoPID(out)
+}
+
+func parseInfoPID(out string) (int, error) {
+	sc := bufio.NewScanner(strings.NewReader(out))
+	for sc.Scan() {
+		key, value, ok := strings.Cut(strings.TrimSpace(sc.Text()), ":")
+		if !ok || strings.TrimSpace(key) != "Pid" {
+			continue
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(value))
+		if err != nil || pid <= 0 {
+			return 0, fmt.Errorf("invalid HAProxy Pid %q", strings.TrimSpace(value))
+		}
+		return pid, nil
+	}
+	if err := sc.Err(); err != nil {
+		return 0, fmt.Errorf("read HAProxy show info: %w", err)
+	}
+	return 0, fmt.Errorf("HAProxy show info has no Pid field")
+}
+
 // SetState sends `set server <backend>/<server> state <state>`. HAProxy
 // answers nothing on success; any text is an error message.
 func (r Runtime) SetState(ctx context.Context, backend, server, st string) error {

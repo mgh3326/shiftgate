@@ -751,13 +751,56 @@ func TestRenderRefusesWildcardAndRequiresFlag(t *testing.T) {
 
 func TestRenderWaitsUntilBackendAppears(t *testing.T) {
 	h := newHarness(t)
-	router := &renderWaitRouter{base: h.gate.Router, showAfter: 3}
+	router := &renderWaitRouter{base: h.gate.Router, showAfter: 3, changeAtPoll: 3}
 	h.gate.Router = router
 	if _, err := h.gate.Render(context.Background(), deploy.RenderOptions{}); err != nil {
 		t.Fatalf("render after backend appeared: %v", err)
 	}
 	if got := router.callCount(); got != 3 {
 		t.Fatalf("runtime polls = %d, want 3", got)
+	}
+}
+
+func TestRenderWaitsForWorkerPIDChange(t *testing.T) {
+	h := newHarness(t)
+	router := &renderWaitRouter{base: h.gate.Router, showAfter: 1, changeAtPoll: 3}
+	h.gate.Router = router
+	if _, err := h.gate.Render(context.Background(), deploy.RenderOptions{}); err != nil {
+		t.Fatalf("render after worker pid changed: %v", err)
+	}
+	if got := router.pidReads; got != 4 { // one pre-reload read, then three polls
+		t.Fatalf("show info calls = %d, want 4", got)
+	}
+	if got := router.callCount(); got != 3 {
+		t.Fatalf("runtime backend polls = %d, want 3", got)
+	}
+}
+
+func TestRenderTimesOutWhileOldWorkerAlreadyHasBackends(t *testing.T) {
+	h := newHarness(t)
+	wait := config.Duration(time.Second)
+	h.cfg.HAProxy.ReloadWait = &wait
+	router := &renderWaitRouter{base: h.gate.Router, showAfter: 1}
+	h.gate.Router = router
+	_, err := h.gate.Render(context.Background(), deploy.RenderOptions{})
+	want := "render: reloaded, but HAProxy still answers from the old worker (pid 4242) after 1s"
+	if err == nil || deploy.ExitCode(err) != deploy.CodeFailed || !strings.Contains(err.Error(), want) {
+		t.Fatalf("want old-worker timeout, got %v", err)
+	}
+	if got := router.callCount(); got < 2 {
+		t.Fatalf("backend polls = %d, want repeated polls", got)
+	}
+}
+
+func TestRenderAcceptsBackendWhenOldPIDIsUnknown(t *testing.T) {
+	h := newHarness(t)
+	router := &renderWaitRouter{base: h.gate.Router, showAfter: 1, failInitialPID: true}
+	h.gate.Router = router
+	if _, err := h.gate.Render(context.Background(), deploy.RenderOptions{}); err != nil {
+		t.Fatalf("render with unknown old pid and present backends: %v", err)
+	}
+	if got := router.runtimeCallCount(); got != 2 { // failed pre-reload PID read plus one backend poll
+		t.Fatalf("runtime calls = %d, want 2", got)
 	}
 }
 
@@ -792,10 +835,46 @@ func TestRenderSkipsRuntimeWaitWithoutReloadOrWithDryRun(t *testing.T) {
 			if _, err := h.gate.Render(context.Background(), tc.opts); err != nil {
 				t.Fatalf("render: %v", err)
 			}
-			if got := router.callCount(); got != 0 {
+			if got := router.runtimeCallCount(); got != 0 {
 				t.Fatalf("runtime calls = %d, want 0", got)
 			}
 		})
+	}
+}
+
+func TestRenderSkipsRuntimeWaitWithoutBlueGreenServices(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Services = []*config.Service{{
+		Name: "legacy", Frontend: "ft_legacy", Backend: "bk_legacy",
+		Binds: []string{"127.0.0.1:8080"}, Upstream: "127.0.0.1:8081",
+	}}
+	router := &renderWaitRouter{base: h.gate.Router}
+	h.gate.Router = router
+	if _, err := h.gate.Render(context.Background(), deploy.RenderOptions{}); err != nil {
+		t.Fatalf("render static upstream only: %v", err)
+	}
+	if got := router.runtimeCallCount(); got != 0 {
+		t.Fatalf("runtime calls = %d, want 0", got)
+	}
+}
+
+func TestRenderTimeoutKeepsLastBackendActuallyProbed(t *testing.T) {
+	h := newHarness(t)
+	wait := config.Duration(time.Second)
+	h.cfg.HAProxy.ReloadWait = &wait
+	api := *h.cfg.Services[0]
+	api.Name, api.Frontend, api.Backend = "api", "ft_api", "bk_api"
+	api.Binds = []string{"127.0.0.1:9090"}
+	api.Ports = config.Ports{Blue: 19090, Green: 19091}
+	h.cfg.Services = append(h.cfg.Services, &api)
+	router := &expiringWaitRouter{calls: map[string]int{}}
+	h.gate.Router = router
+	_, err := h.gate.Render(context.Background(), deploy.RenderOptions{})
+	if err == nil || deploy.ExitCode(err) != deploy.CodeFailed || !strings.Contains(err.Error(), "backend bk_web") {
+		t.Fatalf("want the last actual backend failure, got %v", err)
+	}
+	if got := router.callCount("bk_api"); got != 1 {
+		t.Fatalf("calls for bk_api after the wait expired = %d, want 1 actual probe", got)
 	}
 }
 

@@ -320,26 +320,57 @@ func (g *Gate) Render(ctx context.Context, o RenderOptions) ([]byte, error) {
 	if o.NoReload {
 		return data, nil
 	}
+	var oldPID *int
+	if len(g.blueGreenBackends()) != 0 {
+		if pid, err := g.runtimePID(ctx); err == nil {
+			oldPID = &pid
+		}
+	}
 	if err := haproxy.Reload(ctx, g.Cfg); err != nil {
 		return nil, fail(CodeFailed, "%v", err)
 	}
 	wait := g.Cfg.HAProxy.ReloadWait.D()
-	if backend, err := g.waitForReload(ctx, wait); err != nil {
+	condition, err := g.waitForReload(ctx, wait, oldPID)
+	if err != nil {
+		if condition == "old worker" {
+			return nil, fail(CodeFailed, "render: reloaded, but HAProxy still answers from the old worker (pid %d) after %s", *oldPID, wait)
+		}
+		if condition == "worker identity" {
+			return nil, fail(CodeFailed, "render: reloaded, but HAProxy worker identity could not be verified after %s: %v", wait, err)
+		}
+		backend := condition
 		return nil, fail(CodeFailed, "render: reloaded, but HAProxy does not serve backend %s yet after %s: %v", backend, wait, err)
 	}
 	return data, nil
 }
 
-// waitForReload keeps Render's host lock held until each blue-green backend
-// appears in the runtime API with both colour names. Static upstreams are
-// configured outside shiftgate's blue-green lifecycle and need no wait.
-func (g *Gate) waitForReload(ctx context.Context, wait time.Duration) (string, error) {
+type runtimePIDReader interface {
+	PID(context.Context) (int, error)
+}
+
+func (g *Gate) runtimePID(ctx context.Context) (int, error) {
+	r, ok := g.Router.(runtimePIDReader)
+	if !ok {
+		return 0, fmt.Errorf("HAProxy runtime does not report process identity")
+	}
+	return r.PID(ctx)
+}
+
+func (g *Gate) blueGreenBackends() []string {
 	var backends []string
 	for _, svc := range g.Cfg.Services {
 		if !svc.Static() {
 			backends = append(backends, svc.Backend)
 		}
 	}
+	return backends
+}
+
+// waitForReload keeps Render's host lock held until each blue-green backend
+// appears in the runtime API with both colour names. Static upstreams are
+// configured outside shiftgate's blue-green lifecycle and need no wait.
+func (g *Gate) waitForReload(ctx context.Context, wait time.Duration, oldPID *int) (string, error) {
+	backends := g.blueGreenBackends()
 	if len(backends) == 0 {
 		return "", nil
 	}
@@ -351,12 +382,31 @@ func (g *Gate) waitForReload(ctx context.Context, wait time.Duration) (string, e
 	defer ticker.Stop()
 
 	for {
-		var lastBackend string
-		var lastErr error
+		workerReady := oldPID == nil
+		workerUnchanged := false
+		var workerErr error
+		if oldPID != nil {
+			pid, err := g.runtimePID(waitCtx)
+			switch {
+			case err != nil:
+				workerErr = err
+			case pid == *oldPID:
+				workerUnchanged = true
+				workerErr = fmt.Errorf("runtime still reports pid %d", pid)
+			default:
+				workerReady = true
+			}
+		}
+
+		failedBackend := ""
+		var backendErr error
 		allReady := true
 		for _, backend := range backends {
+			if waitCtx.Err() != nil {
+				break
+			}
 			if g.Router == nil {
-				lastBackend, lastErr, allReady = backend, fmt.Errorf("HAProxy runtime API is not configured"), false
+				failedBackend, backendErr, allReady = backend, fmt.Errorf("HAProxy runtime API is not configured"), false
 				continue
 			}
 			servers, err := g.Router.Servers(waitCtx, backend)
@@ -372,25 +422,37 @@ func (g *Gate) waitForReload(ctx context.Context, wait time.Duration) (string, e
 				}
 			}
 			if err != nil {
-				lastBackend, lastErr, allReady = backend, err, false
+				failedBackend, backendErr, allReady = backend, err, false
 			}
-		}
-		if allReady {
-			return "", nil
 		}
 		if waitCtx.Err() != nil {
-			if lastErr == nil {
-				lastErr = waitCtx.Err()
+			if failedBackend != "" {
+				return failedBackend, backendErr
 			}
-			return lastBackend, lastErr
+			if oldPID != nil && !workerReady {
+				if workerUnchanged {
+					return "old worker", workerErr
+				}
+				return "worker identity", workerErr
+			}
+			return backends[0], waitCtx.Err()
+		}
+		if allReady && workerReady {
+			return "", nil
 		}
 		select {
 		case <-ticker.C:
 		case <-waitCtx.Done():
-			if lastErr == nil {
-				lastErr = waitCtx.Err()
+			if failedBackend != "" {
+				return failedBackend, backendErr
 			}
-			return lastBackend, lastErr
+			if oldPID != nil && !workerReady {
+				if workerUnchanged {
+					return "old worker", workerErr
+				}
+				return "worker identity", workerErr
+			}
+			return backends[0], waitCtx.Err()
 		}
 	}
 }

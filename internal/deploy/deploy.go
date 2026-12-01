@@ -28,7 +28,7 @@ import (
 
 // Exit codes.
 const (
-	CodeFailed   = 1  // operation failed; the old colour keeps serving
+	CodeFailed   = 1  // operation failed; inspect the error for the operation-specific outcome
 	CodeUsage    = 2  // bad command line
 	CodeRecovery = 3  // routing may have changed; run `shiftgate recover`
 	CodeLocked   = 75 // another operation holds the lock (EX_TEMPFAIL)

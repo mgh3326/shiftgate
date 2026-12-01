@@ -48,10 +48,26 @@ type fakeDocker struct {
 // renderWaitRouter hides the backend until the configured Servers poll. A
 // zero showAfter keeps it unavailable for the whole render wait.
 type renderWaitRouter struct {
-	base      haproxy.Router
-	showAfter int
-	calls     int
-	mu        sync.Mutex
+	base           haproxy.Router
+	showAfter      int
+	changeAtPoll   int
+	failInitialPID bool
+	calls          int
+	pidReads       int
+	mu             sync.Mutex
+}
+
+func (r *renderWaitRouter) PID(ctx context.Context) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pidReads++
+	if r.failInitialPID && r.pidReads == 1 {
+		return 0, fmt.Errorf("show info unavailable")
+	}
+	if r.pidReads > 1 && r.changeAtPoll > 0 && r.pidReads-1 >= r.changeAtPoll {
+		return 4243, nil
+	}
+	return 4242, nil
 }
 
 func (r *renderWaitRouter) SetState(ctx context.Context, backend, server, state string) error {
@@ -77,6 +93,58 @@ func (r *renderWaitRouter) callCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.calls
+}
+
+func (r *renderWaitRouter) runtimeCallCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls + r.pidReads
+}
+
+type expiringWaitRouter struct {
+	mu    sync.Mutex
+	pids  int
+	calls map[string]int
+}
+
+func (r *expiringWaitRouter) PID(context.Context) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pids++
+	return 0, fmt.Errorf("show info unavailable")
+}
+
+func (r *expiringWaitRouter) Servers(ctx context.Context, backend string) (map[string]haproxy.ServerState, error) {
+	r.mu.Lock()
+	r.calls[backend]++
+	calls := r.calls[backend]
+	r.mu.Unlock()
+	switch backend {
+	case "bk_web":
+		if calls == 1 {
+			return nil, fmt.Errorf("Can't find backend %s", backend)
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	case "bk_api":
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return map[string]haproxy.ServerState{"blue": {}, "green": {}}, nil
+	default:
+		return nil, fmt.Errorf("unexpected backend %s", backend)
+	}
+}
+
+func (r *expiringWaitRouter) SetState(context.Context, string, string, string) error { return nil }
+func (r *expiringWaitRouter) Sessions(context.Context, string, string) (int, error) {
+	return 0, nil
+}
+
+func (r *expiringWaitRouter) callCount(backend string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls[backend]
 }
 
 type fakeCtr struct {

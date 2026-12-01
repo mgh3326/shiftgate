@@ -36,6 +36,7 @@ type Fake struct {
 	Path string
 
 	mu       sync.Mutex
+	pid      int
 	backends map[string]map[string]*Server
 	commands []string
 	hook     func(cmd string) *Action
@@ -52,7 +53,7 @@ func New(t testing.TB, backends map[string][]string) *Fake {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &Fake{Path: filepath.Join(dir, "admin.sock"), backends: map[string]map[string]*Server{}}
+	f := &Fake{Path: filepath.Join(dir, "admin.sock"), pid: 4242, backends: map[string]map[string]*Server{}}
 	for be, servers := range backends {
 		f.backends[be] = map[string]*Server{}
 		for _, s := range servers {
@@ -73,6 +74,13 @@ func New(t testing.TB, backends map[string][]string) *Fake {
 		os.RemoveAll(dir)
 	})
 	return f
+}
+
+// SetPID changes the process identity returned by `show info`.
+func (f *Fake) SetPID(pid int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pid = pid
 }
 
 // Hook installs a function that may override the answer to a command.
@@ -150,6 +158,8 @@ func (f *Fake) handle(cmd string) (string, bool) {
 func (f *Fake) apply(cmd string) string {
 	fields := strings.Fields(cmd)
 	switch {
+	case cmd == "show info":
+		return fmt.Sprintf("Name: HAProxy\nPid: %d\nVersion: fake\n", f.pid)
 	case len(fields) == 5 && fields[0] == "set" && fields[1] == "server" && fields[3] == "state":
 		be, sv, ok := strings.Cut(fields[2], "/")
 		s := f.backends[be][sv]
