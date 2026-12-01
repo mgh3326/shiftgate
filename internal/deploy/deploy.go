@@ -83,8 +83,10 @@ type Gate struct {
 	Health health.Checker
 	// Registry resolves tags for `follow`; nil disables follow.
 	Registry Resolver
-	Log      io.Writer
-	Now      func() time.Time
+	// GitHubBaseURL defaults to https://api.github.com.
+	GitHubBaseURL string
+	Log           io.Writer
+	Now           func() time.Time
 
 	// Poll is the runtime-API read-back interval (default 250ms).
 	Poll time.Duration
@@ -253,12 +255,12 @@ func (g *Gate) Deploy(ctx context.Context, name, digest string) (*Result, error)
 	if err := g.requirePending(ss); err != nil {
 		return nil, err
 	}
-	return g.deployLocked(ctx, ss, digest)
+	return g.deployLocked(ctx, ss, digest, false)
 }
 
 // deployLocked runs a deploy inside a session that holds the locks and has
 // no pending intent.
-func (g *Gate) deployLocked(ctx context.Context, ss *session, digest string) (*Result, error) {
+func (g *Gate) deployLocked(ctx context.Context, ss *session, digest string, alreadyPulled bool) (*Result, error) {
 	svc, cur, name := ss.svc, ss.cur, ss.svc.Name
 	if err := g.precheck(ctx, svc); err != nil {
 		return nil, err
@@ -283,8 +285,10 @@ func (g *Gate) deployLocked(ctx context.Context, ss *session, digest string) (*R
 	g.logf("%s: deploy %s → %s (op %s)", name, short(digest), target, op.OpID)
 
 	ref := svc.Image + "@" + digest
-	if err := g.Docker.Pull(ctx, ref); err != nil {
-		return nil, g.abort(ss, "pull_failed", err, false)
+	if !alreadyPulled {
+		if err := g.Docker.Pull(ctx, ref); err != nil {
+			return nil, g.abort(ss, "pull_failed", err, false)
+		}
 	}
 	g.reportPull(ctx, ss, ref)
 	// pre_deploy runs while the old colour serves and before the target
@@ -588,6 +592,9 @@ func (g *Gate) commit(ctx context.Context, ss *session) (*Result, error) {
 	cur.LastSwapAt = g.now()
 	cur.LastOp, cur.LastOpID, cur.LastResult, cur.LastError = op.Op, op.OpID, "ok", ""
 	cur.LastPullReport = op.PullReport
+	if op.Op == "deploy" && cur.Gate != nil && cur.Gate.Digest == to.Digest {
+		cur.Gate = nil
+	}
 	switch {
 	case op.Op == "rollback" && op.From != nil:
 		// follow must not bring back the digest that was just rolled back.

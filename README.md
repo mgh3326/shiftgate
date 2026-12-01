@@ -163,6 +163,11 @@ services:
         - /etc/web/migration.env
     registry_auth_file: /etc/shiftgate/registry.env  # optional; for `follow` on a private image
 
+    follow:                        # optional; require public GitHub commit statuses
+      github: example/web          # required public GitHub repository (owner/repo)
+      require_status: [deploy-ok]  # non-empty list; every context must be successful
+      recheck: 5m                  # default 5m; allowed 1m–1h
+
   - name: legacy-unit              # a static route: rendered, never deployed
     binds: ["192.0.2.10:8768"]
     upstream: 127.0.0.1:8768
@@ -172,7 +177,11 @@ services:
 `run_args` may not set flags that shiftgate manages: `--name`, `--label`,
 `--network`, `-p`, `--env-file`, `-e`, `--restart`, `-d`, `--rm`,
 `--privileged`, `--entrypoint`, `--cap-add`, `--log-driver`, `--log-opt` and
-similar.
+similar. With `follow.require_status` enabled, `run_args` also refuses
+`--platform` and the `shiftgate follow` process requires
+`DOCKER_DEFAULT_PLATFORM` to be unset or empty. Inspection and both Docker
+runs use the host's variant. `pre_deploy.args` supplies application arguments
+after the image name.
 
 ## Deploy records
 
@@ -310,13 +319,30 @@ is a push-only workflow for this setup.
 omits it). For a multi-arch image that is the index digest, the same one
 `docker pull image@digest` and `docker/build-push-action` report.
 
+With `follow.require_status` configured, shiftgate pulls the candidate
+digest and uses its OCI labels `org.opencontainers.image.revision` (a
+40-character commit SHA) and `org.opencontainers.image.source` (a public
+`https://github.com/<owner>/<repo>` URL with an optional `.git` suffix).
+The source repository must match `follow.github` case-insensitively.
+A mismatch returns `waiting (source_mismatch)` without a GitHub request.
+Shiftgate requests statuses from the configured repository. Every listed
+commit status context must report `success` in the same response before
+deployment. Shiftgate requests GitHub's maximum page size of 100. A required
+context absent from that response keeps the digest waiting, including when it
+appears on a later page.
+Missing labels, pending or failed statuses, and GitHub read errors produce
+`waiting` with exit 0. Shiftgate stores the waiting result in `state.json`
+and reuses it for that digest until `recheck` elapses. A new digest gets a
+fresh check, and active and held digests skip the check. Anonymous GitHub
+requests share a budget of 60 per hour per IP across all services.
+
 The hold lives in `state.json` (`hold: {digest, reason, op_id, at}`). It
 is released when the tag resolves to any other digest, or when the held
 digest is deployed explicitly with `shiftgate deploy`.
 
 `follow` converges on the tag. If you `deploy` a digest by hand that the
 tag does not point at, the next `follow` run replaces it with the tag's
-digest (unless that digest is held). Pause the follow job while you run a
+digest when it is eligible. Pause the follow job while you run a
 hand-picked version.
 
 ### Push-based CI over SSH (alternative)

@@ -200,3 +200,47 @@ func TestRecordConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestFollowConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name, block, invalid string
+		recheck              time.Duration
+	}{
+		{"default", "{github: example/web, require_status: [deploy-ok, 'CI / test_1.0']}", "", 5 * time.Minute},
+		{"minimum", "{github: example/web, require_status: [deploy-ok], recheck: 1m}", "", time.Minute},
+		{"maximum", "{github: example/web, require_status: [deploy-ok], recheck: 1h}", "", time.Hour},
+		{"empty list", "{github: example/web, require_status: []}", "follow.require_status", 0},
+		{"newline", `{github: example/web, require_status: ["deploy\nok"]}`, "follow.require_status", 0},
+		{"too short", "{github: example/web, require_status: [deploy-ok], recheck: 30s}", "follow.recheck", 0},
+		{"zero", "{github: example/web, require_status: [deploy-ok], recheck: 0s}", "follow.recheck", 0},
+		{"too long", "{github: example/web, require_status: [deploy-ok], recheck: 61m}", "follow.recheck", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := config.Parse([]byte(base + "    follow: " + tc.block + "\n"))
+			if tc.invalid != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.invalid) {
+					t.Fatalf("want %s validation error, got %v", tc.invalid, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := cfg.Services[0].Follow
+			if got.GitHub != "example/web" || got.Recheck.D() != tc.recheck || got.RequireStatus[0] != "deploy-ok" {
+				t.Fatalf("unexpected follow config: %+v", got)
+			}
+		})
+	}
+}
+
+func TestFollowAllowsPreDeployPlatformApplicationArgs(t *testing.T) {
+	for _, args := range []string{"[migrate, --platform=x]", "[migrate, --platform, x]"} {
+		t.Run(args, func(t *testing.T) {
+			_, err := config.Parse([]byte(base + "    follow: {github: example/web, require_status: [deploy-ok]}\n    pre_deploy: {args: " + args + "}\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

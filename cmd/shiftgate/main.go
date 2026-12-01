@@ -285,6 +285,8 @@ func printFollow(w io.Writer, r *deploy.FollowResult) {
 	case deploy.FollowHeld:
 		fmt.Fprintf(w, "follow %s: %s is %s, held (%s, op %s); waiting for a new digest\n",
 			r.Service, r.Tag, shortDigest(r.Digest), r.Hold.Reason, r.Hold.OpID)
+	case deploy.FollowWaiting:
+		fmt.Fprintf(w, "follow %s: %s is %s, waiting (%s)\n", r.Service, r.Tag, shortDigest(r.Digest), r.Reason)
 	case deploy.FollowDeployed:
 		printResult(w, r.Deploy)
 	}
