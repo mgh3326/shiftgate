@@ -2,6 +2,7 @@ package config
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -413,13 +414,24 @@ func (b *Binary) validateLifecycle(where string, bad func(string, ...any)) {
 }
 
 // Reserve install directories for symlink layouts and sidecar names for file layouts.
-func validateBinaryPaths(binaries []*Binary, bad func(string, ...any)) {
+func validateBinaryPaths(binaries []*Binary, stat func(string) (os.FileInfo, error), bad func(string, ...any)) {
+	checkIdentity := slices.ContainsFunc(binaries, func(b *Binary) bool { return b.Layout.Symlink != nil })
+	directories := make(map[string]os.FileInfo)
 	for i, a := range binaries {
 		x := filepath.Clean(a.Layout.Path())
 		dir := filepath.Dir(x)
+		if _, checked := directories[dir]; checkIdentity && !checked {
+			info, err := stat(dir)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				bad("binary %s: stat install directory %s: %v", a.Name, dir, err)
+			}
+			directories[dir] = info
+		}
 		for _, b := range binaries[:i] {
 			y := filepath.Clean(b.Layout.Path())
-			if (a.Layout.Symlink != nil || b.Layout.Symlink != nil) && dir == filepath.Dir(y) {
+			other := filepath.Dir(y)
+			if (a.Layout.Symlink != nil || b.Layout.Symlink != nil) &&
+				(dir == other || os.SameFile(directories[dir], directories[other])) {
 				bad("%s and %s share %s; a symlink-layout dir belongs to one binary", a.Name, b.Name, dir)
 				continue
 			}

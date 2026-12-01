@@ -415,3 +415,39 @@ func TestCLIBinarySymlinkRefusesDotBasenames(t *testing.T) {
 		})
 	}
 }
+
+func TestCLIBinarySymlinkRejectsAliasedInstallDirectory(t *testing.T) {
+	const file = "file: /unused/tool"
+	const symlink = `symlink: {dir: /unused/Owned, name: "panewire-{sha8}", link: panewire-current}`
+	for _, tc := range []struct{ name, layout string }{
+		{"file", "file: /unused/owned/other"},
+		{"symlink", `symlink: {dir: /unused/owned, name: "other-{sha8}", link: other-current}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, binaryFields, _ := strings.Cut(binaryEntry, "  - name: tool\n")
+			entry := strings.Replace(binaryEntry, file, symlink, 1) +
+				"  - name: other\n" + strings.Replace(binaryFields, file, tc.layout, 1)
+			c := binaryCLI(t, entry)
+			dir := filepath.Dir(c.config)
+			owned := filepath.Join(dir, "Owned")
+			if err := os.Mkdir(owned, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(owned)
+			if err != nil {
+				t.Fatal(err)
+			}
+			alias, err := os.Stat(filepath.Join(dir, "owned"))
+			if os.IsNotExist(err) {
+				t.Skip("test requires case-insensitive directory aliases")
+			}
+			if err != nil || !os.SameFile(info, alias) {
+				t.Fatalf("expected two spellings of the same directory: %v", err)
+			}
+			code, out := c.run("status", "--json")
+			if code != 78 || !strings.Contains(out, "a symlink-layout dir belongs to one binary") {
+				t.Fatalf("exit %d, want 78: %s", code, out)
+			}
+		})
+	}
+}
