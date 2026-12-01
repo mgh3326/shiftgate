@@ -152,7 +152,7 @@ func (r *binaryRun) restore(ctx context.Context, p *state.BinaryIntent, cause er
 			return r.recoveryError("restore failed (%v); save failure: %v", err, saveErr)
 		}
 		if !p.RecordHandled {
-			if saveErr := r.deliverOrKeepRecord(ctx, r.bin.Name, p.OpID, p.Record); saveErr != nil {
+			if saveErr := r.deliverOrKeepRecord(context.WithoutCancel(ctx), r.bin.Name, p.OpID, p.Record); saveErr != nil {
 				return r.recoveryError("restore failed (%v); persist failed record delivery: %v", err, saveErr)
 			}
 			p.RecordHandled = true

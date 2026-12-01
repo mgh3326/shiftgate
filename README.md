@@ -139,6 +139,7 @@ haproxy:
   timeouts: {connect: 5s, client: 1m, server: 1m, tunnel: 0s, http_request: 10s}
 services:
   - name: web                      # [a-z][a-z0-9-]*; containers are shiftgate-web-blue / -green
+    record: off                    # 선택 사항; 이 서비스의 배포 기록 훅을 끔
     mode: http                     # http | tcp
     binds: ["127.0.0.1:8080"]      # frontend listeners (must be in allowed_binds)
     frontend: ft_web               # default ft_<name>
@@ -191,6 +192,7 @@ The command receives one JSON object on stdin followed by EOF, after state
 is saved, the swap log is appended and the service lock is released.
 The command's stdout and stderr are discarded. Hook failures produce a
 warning on shiftgate's stderr and preserve the operation result.
+컨테이너 레코드 전달에 실패하면 페이로드를 `<state_dir>/<svc>/records/`에 보관하고, 해당 서비스의 다음 작업에서 다시 전달합니다.
 
 | Field | Value |
 | --- | --- |
@@ -359,6 +361,7 @@ existing, symlink-free parent directory.
 ```yaml
 binaries:
   - name: shiftgate
+    record: off
     github: mgh3326/shiftgate
     asset: shiftgate-linux-arm64
     require_status: [deploy-ok]

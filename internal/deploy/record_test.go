@@ -332,6 +332,64 @@ func TestDeployRecord(t *testing.T) {
 	}
 }
 
+func TestServiceRecordOptOutIsPerService(t *testing.T) {
+	h := newHarness(t)
+	output := h.configureRecord("capture")
+	h.docker.imageInfo[digest(1)] = docker.ImageInfo{Revision: revision1}
+	h.cfg.Services[0].Record = true
+	if _, err := h.gate.Deploy(context.Background(), "web", digest(1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(output); !os.IsNotExist(err) {
+		t.Fatalf("opted-out service called the record hook: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(h.store.Dir, "web", "records")); !os.IsNotExist(err) {
+		t.Fatalf("opted-out service kept a record: %v", err)
+	}
+
+	other := *h.cfg.Services[0]
+	other.Name = "api"
+	other.Record = false
+	h.cfg.Services = append(h.cfg.Services, &other)
+	if _, err := h.gate.Deploy(context.Background(), "api", digest(1)); err != nil {
+		t.Fatal(err)
+	}
+	lines, err := os.ReadFile(output)
+	if err != nil || strings.Count(string(lines), "\n") != 1 || !strings.Contains(string(lines), `"service":"api"`) {
+		t.Fatalf("default-enabled service record = %q, %v", lines, err)
+	}
+}
+
+func TestContainerRecordFailureIsKeptAndRetriedBeforeNextDeploy(t *testing.T) {
+	h := newHarness(t)
+	h.docker.imageInfo[digest(1)] = docker.ImageInfo{Revision: revision1}
+	h.docker.imageInfo[digest(2)] = docker.ImageInfo{Revision: revision2}
+	output := h.configureRecord("capture")
+	captureCommand := append([]string(nil), h.cfg.Record.Command...)
+	h.cfg.Record.Command = []string{"/bin/false"}
+	first, err := h.gate.Deploy(context.Background(), "web", digest(1))
+	if err != nil {
+		t.Fatalf("hook failure changed deploy result: %v", err)
+	}
+	kept := filepath.Join(h.store.Dir, "web", "records", first.OpID+".json")
+	payload, err := os.ReadFile(kept)
+	if err != nil || !strings.Contains(string(payload), `"source":"shiftgate deploy op `+first.OpID+`"`) {
+		t.Fatalf("kept record = %s, %v", payload, err)
+	}
+
+	h.cfg.Record.Command = captureCommand
+	if _, err := h.gate.Deploy(context.Background(), "web", digest(2)); err != nil {
+		t.Fatal(err)
+	}
+	lines, err := os.ReadFile(output)
+	if err != nil || strings.Count(string(lines), "\n") != 2 || !strings.Contains(strings.Split(string(lines), "\n")[0], first.OpID) {
+		t.Fatalf("retry and next record order = %q, %v", lines, err)
+	}
+	if _, err := os.Stat(kept); !os.IsNotExist(err) {
+		t.Fatalf("accepted record was not deleted: %v", err)
+	}
+}
+
 func TestUnhealthyDeployRecord(t *testing.T) {
 	h := newHarness(t)
 	h.docker.imageInfo[digest(1)] = docker.ImageInfo{Revision: revision1}
@@ -438,6 +496,44 @@ func TestFollowRecord(t *testing.T) {
 	}
 	if strings.Count(log.String(), "record command failed (the operation result stands): could not read an image revision label") != 1 {
 		t.Fatalf("unexpected log: %q", log.String())
+	}
+}
+
+func TestFollowUpToDateRetriesKeptContainerRecordOnce(t *testing.T) {
+	h := newHarness(t)
+	h.mustDeploy(1)
+	output := h.configureRecord("capture")
+	dir := filepath.Join(h.store.Dir, "web", "records")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	kept := filepath.Join(dir, "older-op.json")
+	if err := os.WriteFile(kept, []byte(`{"schema":"deploy-record/v0","service":"web","source":"older-op"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.gate.Registry = recordResolver(digest(1))
+	result, err := h.gate.Follow(context.Background(), "web", "latest")
+	if err != nil || result.Action != deploy.FollowUpToDate {
+		t.Fatalf("follow = %+v, %v", result, err)
+	}
+	lines, err := os.ReadFile(output)
+	if err != nil || strings.Count(string(lines), "\n") != 1 || !strings.Contains(string(lines), "older-op") {
+		t.Fatalf("follow retry output = %q, %v", lines, err)
+	}
+	if _, err := os.Stat(kept); !os.IsNotExist(err) {
+		t.Fatalf("accepted kept record remains: %v", err)
+	}
+
+	if err := os.WriteFile(kept, []byte(`{"schema":"deploy-record/v0","service":"web","source":"older-op"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.cfg.Record.Command = []string{"/bin/false"}
+	result, err = h.gate.Follow(context.Background(), "web", "latest")
+	if err != nil || result.Action != deploy.FollowUpToDate {
+		t.Fatalf("failing retry changed follow result: %+v, %v", result, err)
+	}
+	if _, err := os.Stat(kept); err != nil {
+		t.Fatalf("failing hook did not keep payload: %v", err)
 	}
 }
 

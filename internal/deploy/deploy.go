@@ -251,6 +251,11 @@ func (g *Gate) Deploy(ctx context.Context, name, digest string) (*Result, error)
 	if !digestRE.MatchString(digest) {
 		return nil, fail(CodeUsage, "--digest must be sha256:<64 hex>, got %q", digest)
 	}
+	svc, err := g.blueGreen(name)
+	if err != nil {
+		return nil, err
+	}
+	g.retryServiceRecords(ctx, svc)
 	ss, err := g.begin(ctx, name)
 	if err != nil {
 		return nil, err
@@ -334,6 +339,11 @@ func (g *Gate) deployLocked(ctx context.Context, ss *session, digest string, alr
 
 // Rollback promotes the previous colour's existing container again.
 func (g *Gate) Rollback(ctx context.Context, name string) (*Result, error) {
+	svc, err := g.blueGreen(name)
+	if err != nil {
+		return nil, err
+	}
+	g.retryServiceRecords(ctx, svc)
 	ss, err := g.begin(ctx, name)
 	if err != nil {
 		return nil, err
@@ -434,7 +444,7 @@ func (g *Gate) audit(ss *session, op *state.Intent, result string, cause error, 
 	}
 	if err := g.Store.AppendSwap(r); err != nil {
 		g.logf("%s: swap log append failed (the operation result stands): %v", ss.svc.Name, err)
-	} else if g.Cfg.Record != nil && op.Op != healAuditOp {
+	} else if g.Cfg.Record != nil && !bool(ss.svc.Record) && op.Op != healAuditOp {
 		ss.records = append(ss.records, r)
 	}
 }
@@ -698,6 +708,11 @@ func (g *Gate) syncConfig(ctx context.Context) error {
 
 // Recover resolves an operation interrupted after its intent was written.
 func (g *Gate) Recover(ctx context.Context, name string) (string, error) {
+	svc, err := g.blueGreen(name)
+	if err != nil {
+		return "", err
+	}
+	g.retryServiceRecords(ctx, svc)
 	ss, err := g.begin(ctx, name)
 	if err != nil {
 		return "", err

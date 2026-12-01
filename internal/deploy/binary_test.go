@@ -263,6 +263,18 @@ func TestBinaryUnparseableAdoption(t *testing.T) {
 	}
 }
 
+func TestBinaryRecordOptOut(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.gate.Cfg.Binaries[0].Record = true
+	f.follow(0, FollowDeployed, "")
+	if _, err := os.Stat(f.records); !os.IsNotExist(err) {
+		t.Fatalf("opted-out binary called the record hook: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(f.gate.Store.Dir, "tool", "records")); !os.IsNotExist(err) {
+		t.Fatalf("opted-out binary kept a record: %v", err)
+	}
+}
+
 func TestBinaryCandidateWaiting(t *testing.T) {
 	f := newReleaseFixture(t)
 	for _, tag := range []string{"invalid", "%"} {
