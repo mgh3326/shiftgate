@@ -17,6 +17,7 @@ const (
 	FollowUpToDate = "up_to_date" // the tag already points at the active digest
 	FollowHeld     = "held"       // the tag points at a held digest
 	FollowDeployed = "deployed"
+	FollowWaiting  = "waiting"
 )
 
 // FollowResult is what `shiftgate follow` did.
@@ -25,6 +26,7 @@ type FollowResult struct {
 	Tag     string      `json:"tag"`
 	Digest  string      `json:"digest"`
 	Action  string      `json:"action"`
+	Reason  string      `json:"reason,omitempty"`
 	Hold    *state.Hold `json:"hold,omitempty"`
 	Deploy  *Result     `json:"deploy,omitempty"`
 }
@@ -72,6 +74,12 @@ func (g *Gate) Follow(ctx context.Context, name, tag string) (*FollowResult, err
 	}
 	cur := ss.cur
 	res := &FollowResult{Service: name, Tag: tag, Digest: digest}
+	if cur.Gate != nil && cur.Gate.Digest != digest {
+		cur.Gate = nil
+		if err := g.Store.Save(cur); err != nil {
+			return nil, fail(CodeFailed, "clear follow gate: %v", err)
+		}
+	}
 	if cur.Active != nil && cur.Active.Digest == digest {
 		res.Action = FollowUpToDate
 		return res, nil
@@ -81,12 +89,21 @@ func (g *Gate) Follow(ctx context.Context, name, tag string) (*FollowResult, err
 		return res, nil
 	}
 	if cur.Hold != nil {
-		// A new digest appeared: the hold has done its job. The intent
-		// write at the start of the deploy persists the release.
+		// The next gate or deploy state write persists the release.
 		g.logf("%s: %s:%s moved past held %s; releasing the hold", name, svc.Image, tag, short(cur.Hold.Digest))
 		cur.Hold = nil
 	}
-	dres, err := g.deployLocked(ctx, ss, digest)
+	if svc.Follow != nil {
+		reason, err := g.followStatus(ctx, ss, digest)
+		if err != nil {
+			return nil, err
+		}
+		if reason != "" {
+			res.Action, res.Reason = FollowWaiting, reason
+			return res, nil
+		}
+	}
+	dres, err := g.deployLocked(ctx, ss, digest, svc.Follow != nil)
 	if err != nil {
 		if ExitCode(err) == CodeFailed && holdResults[ss.aborted] && ctx.Err() == nil {
 			// Do not retry the same failing image (and its pre_deploy) on

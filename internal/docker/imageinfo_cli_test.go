@@ -20,7 +20,7 @@ for a in "$@"; do
   esac
 done
 if [ "$1 $2" != "image inspect" ]; then echo "unexpected: $*" >&2; exit 2; fi
-echo '{"Size":1234,"RootFS":{"Layers":["sha256:a","sha256:b"]},"Config":{"Labels":{"org.opencontainers.image.revision":"1111111111111111111111111111111111111111"}}}'
+echo '{"Size":1234,"RootFS":{"Layers":["sha256:a","sha256:b"]},"Config":{"Labels":{"org.opencontainers.image.revision":"1111111111111111111111111111111111111111","org.opencontainers.image.source":"https://github.com/example/app"}}}'
 `
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -29,7 +29,8 @@ echo '{"Size":1234,"RootFS":{"Layers":["sha256:a","sha256:b"]},"Config":{"Labels
 	if err != nil {
 		t.Fatalf("ImageInfo: %v", err)
 	}
-	if info.Bytes != 1234 || len(info.Layers) != 2 || info.Revision != "1111111111111111111111111111111111111111" {
-		t.Fatalf("ImageInfo = %+v, want size 1234, 2 layers and a revision", info)
+	if info.Bytes != 1234 || len(info.Layers) != 2 || info.Revision != "1111111111111111111111111111111111111111" ||
+		info.Source != "https://github.com/example/app" {
+		t.Fatalf("ImageInfo = %+v, want size 1234, 2 layers and OCI labels", info)
 	}
 }
