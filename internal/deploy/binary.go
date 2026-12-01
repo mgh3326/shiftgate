@@ -170,6 +170,11 @@ func (g *Gate) runBinary(ctx context.Context, name, op, tag string) (*BinaryResu
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.bin.Timeout.D())
 	defer cancel()
+	if op == "follow" && r.cur.InstalledTag != "" {
+		if err := verifyInstalledBinary(r.path, r.cur.InstalledSHA256); err != nil {
+			return nil, fail(CodeFailed, "%s: drift: %v", name, err)
+		}
+	}
 	if err := r.adopt(ctx); err != nil {
 		return nil, err
 	}
@@ -192,20 +197,11 @@ func (g *Gate) runBinary(ctx context.Context, name, op, tag string) (*BinaryResu
 				return r.result(FollowWaiting, "", "bad_latest"), nil
 			}
 			if !newerRelease(tag, r.cur.InstalledTag) {
-				if err := verifyInstalledBinary(r.path, r.cur.InstalledSHA256); err != nil {
-					return nil, fail(CodeFailed, "%s: drift: %v", name, err)
-				}
 				return r.result(FollowUpToDate, tag, ""), nil
 			}
 		}
-		if hold := r.cur.Hold; hold != nil && hold.Tag == tag {
-			if op == "follow" {
-				return r.result(FollowHeld, tag, hold.Reason), nil
-			}
-			r.cur.Hold = nil
-			if err := r.save(); err != nil {
-				return nil, err
-			}
+		if hold := r.cur.Hold; op == "follow" && hold != nil && hold.Tag == tag {
+			return r.result(FollowHeld, tag, hold.Reason), nil
 		}
 		var reason string
 		candidate, reason, err = r.candidate(ctx, tag)
@@ -301,6 +297,9 @@ func (r *binaryRun) install(ctx context.Context, p *state.BinaryIntent) (*Binary
 	r.rememberBackup(p)
 	if p.Previous != nil && p.Op == "rollback" {
 		r.cur.Hold = &state.BinaryHold{Tag: p.Previous.Tag, Reason: "rolled_back", At: r.now()}
+	}
+	if hold := r.cur.Hold; p.Op == "deploy" && hold != nil && hold.Tag == p.Tag {
+		r.cur.Hold = nil
 	}
 	r.cur.Install(p.Candidate)
 	r.cur.Gate = nil

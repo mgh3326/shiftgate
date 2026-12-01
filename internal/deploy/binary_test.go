@@ -631,15 +631,26 @@ func TestBinaryUndoFailureLeavesRecoverableIntent(t *testing.T) {
 }
 
 func TestBinaryStagePreservesOccupiedBackup(t *testing.T) {
-	f := newReleaseFixture(t)
-	f.old()
-	path := f.keptPath("v1.0.0")
-	f.write(path, "independent file", 0o700)
-	_, err := f.gate.FollowBinary(t.Context(), "tool")
-	if ExitCode(err) != 1 || !strings.Contains(err.Error(), path) || f.state().Hold != nil || f.read(path) != "independent file" {
-		t.Fatalf("follow = %v; occupied backup contains %q", err, f.read(path))
+	for _, kind := range []string{"different bytes", "matching bytes"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newReleaseFixture(t)
+			f.old()
+			path := f.keptPath("v1.0.0")
+			body := "independent file"
+			if kind == "matching bytes" {
+				body = f.assets["v1.0.0"]
+			}
+			f.write(path, body, 0o751)
+			if err := os.Chmod(path, 0o751); err != nil {
+				t.Fatal(err)
+			}
+			_, err := f.gate.FollowBinary(t.Context(), "tool")
+			if ExitCode(err) != 1 || !strings.Contains(err.Error(), path) || f.state().Hold != nil || f.read(path) != body {
+				t.Fatalf("follow = %v; occupied backup contains %q", err, f.read(path))
+			}
+			f.assertInstalled("v1.0.0")
+		})
 	}
-	f.assertInstalled("v1.0.0")
 }
 
 func TestBinaryRecoverRefusesChangedInstallPath(t *testing.T) {
@@ -861,5 +872,64 @@ func TestBinaryRefusesChangedInstallDirectoryBeforeSwitch(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(moved, "tool.new")); !os.IsNotExist(err) {
 		t.Fatalf("operation staging file survived cleanup: %v", err)
+	}
+}
+
+func TestBinaryFollowReportsDriftBeforeStatus(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.follow(0, FollowDeployed, "")
+	if err := os.Remove(f.path); err != nil {
+		t.Fatal(err)
+	}
+	f.latest, f.status = "v1.2.0", "pending"
+	f.release(f.latest, binaryScript(f.latest))
+	before := f.requests.Load()
+	res, err := f.gate.FollowBinary(t.Context(), "tool")
+	if ExitCode(err) != 1 || !strings.Contains(err.Error(), "drift") || f.requests.Load() != before {
+		t.Fatalf("follow after drift = %+v, %v; sent %d requests", res, err, f.requests.Load()-before)
+	}
+}
+
+func TestBinaryFailedExplicitDeployPreservesHold(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.old()
+	f.follow(0, FollowDeployed, "")
+	if _, err := f.gate.RollbackBinary(t.Context(), "tool"); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := f.gate.Store.LockHost(false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Unlock()
+	f.gate.HostLockWait = time.Millisecond
+	if _, err := f.gate.DeployBinary(t.Context(), "tool", f.latest); ExitCode(err) != 75 {
+		t.Fatalf("contended explicit deploy = %v, want exit 75", err)
+	}
+	s := f.state()
+	if s.Hold == nil || s.Hold.Tag != f.latest || s.Hold.Reason != "rolled_back" {
+		t.Fatalf("contended explicit deploy lost the hold: %+v", s.Hold)
+	}
+	f.follow(0, FollowHeld, "rolled_back")
+}
+
+func TestBinaryAbsentRestoreRequiresDirectorySync(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires a user subject to directory permission checks")
+	}
+	f := newReleaseFixture(t)
+	dir := filepath.Join(filepath.Dir(f.path), "bin")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.path = filepath.Join(dir, "tool")
+	defer os.Chmod(dir, 0o700)
+	if err := os.Chmod(dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	p := &state.BinaryIntent{InstallPath: f.path}
+	r := binaryRun{Gate: f.gate, bin: f.gate.Cfg.Binary("tool"), path: f.path}
+	if err := r.restorePrevious(t.Context(), p); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("absent restore with an unsyncable install directory = %v, want permission error", err)
 	}
 }

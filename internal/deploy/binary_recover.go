@@ -164,7 +164,9 @@ func (r *binaryRun) restorePrevious(ctx context.Context, p *state.BinaryIntent) 
 	if p.Previous == nil {
 		switch sum {
 		case "":
-			return nil
+			// A prior restore may have unlinked the file and stopped
+			// before syncing the install directory.
+			return syncBinaryDir(files.path)
 		case p.Candidate.SHA256:
 			if p.RestoreFrom == nil || !ownedBinaryFile(files.path, p.RestoreFrom) {
 				return fmt.Errorf("%w: %s", errForeignBinaryFile, files.path)

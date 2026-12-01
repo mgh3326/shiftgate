@@ -717,3 +717,20 @@ func TestFollowManualHoldSkipsRegistryAndAllowsExplicitDeploy(t *testing.T) {
 		t.Fatalf("unheld follow = %+v, %v; registry calls=%d", res, err, reg.tokenCalls)
 	}
 }
+
+func TestFollowManualHoldPreservesRecoveryRequired(t *testing.T) {
+	h := newHarness(t)
+	h.mustDeploy(1)
+	s := h.state()
+	s.ManualHold = &state.ManualHold{Reason: "maintenance"}
+	s.Pending = &state.Intent{Op: "deploy", OpID: "unfinished", Phase: state.PhaseStarting}
+	if err := h.store.Save(s); err != nil {
+		t.Fatal(err)
+	}
+	reg := withRegistry(t, h)
+	reg.push("main", digest(2))
+	res, err := follow(t, h)
+	if deploy.ExitCode(err) != 3 || res != nil || reg.tokenCalls != 0 {
+		t.Fatalf("follow with pending and hold = %+v, %v; registry calls=%d", res, err, reg.tokenCalls)
+	}
+}

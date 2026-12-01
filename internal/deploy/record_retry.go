@@ -32,6 +32,10 @@ func (g *Gate) deliverOrKeepRecord(ctx context.Context, service, opID string, pa
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
+	// Anchor records/ before clearing the intent that owns this payload.
+	if err := syncBinaryDir(dir); err != nil {
+		return err
+	}
 	return state.WriteFileAtomic(path, payload, 0o600)
 }
 

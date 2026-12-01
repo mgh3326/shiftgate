@@ -236,9 +236,10 @@ cannot identify the files needed to undo the switch.
   to the operator.
 - **E — Layout identity.** The intent stores `layout.file`. Recovery
   checks it before touching files for the operation.
-- **F — Installed drift.** An `up_to_date` response requires the
-  configured executable to match the recorded SHA-256. A missing or
-  changed file returns exit 1 with `drift` and preserves state and backups.
+- **F — Installed drift.** Follow verifies a tracked executable against
+  its recorded SHA-256 before querying GitHub or reporting `up_to_date`.
+  A missing or changed file returns exit 1 with `drift` and preserves
+  state and backups.
 - **G — Adopted records.** When the previous file was adopted and has no
   release asset metadata, `previous_ref` is
   `local:<kept copy basename>@sha256:<sum>`.

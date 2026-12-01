@@ -52,6 +52,9 @@ func (g *Gate) Follow(ctx context.Context, name, tag string) (*FollowResult, err
 	// Read committed state before consulting the registry, then check again
 	// under the service lock so a hold arriving during resolution wins.
 	if cur, err := g.Store.Load(name); err == nil && cur.ManualHold != nil {
+		if err := g.requirePending(&session{svc: svc, cur: cur}); err != nil {
+			return nil, err
+		}
 		return manualFollowResult(name, tag, cur.ManualHold), nil
 	}
 	if svc.Follow != nil && os.Getenv("DOCKER_DEFAULT_PLATFORM") != "" {
