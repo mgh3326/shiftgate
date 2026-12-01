@@ -122,6 +122,8 @@ func (f *releaseFixture) crashInRollbackAt(point binaryCheckpoint) {
 	f.gate.binaryCheckpoint = nil
 }
 
+var stopLayouts = []string{"file", "symlink"}
+
 // newLayoutFixture installs v1.0.0 as a plain file or behind a symlink.
 func newLayoutFixture(t *testing.T, layout string) *releaseFixture {
 	t.Helper()
@@ -136,7 +138,7 @@ func newLayoutFixture(t *testing.T, layout string) *releaseFixture {
 // S1: gate, stop, before_start (saw {op_id} and {phase}=forward), switch,
 // start, ready, window.
 func TestBinaryStopStartDeployment(t *testing.T) {
-	for _, layout := range []string{"file", "symlink"} {
+	for _, layout := range stopLayouts {
 		t.Run(layout, func(t *testing.T) {
 			f := newLayoutFixture(t, layout)
 			_, trace := f.splitUnit("", 2)
@@ -268,7 +270,7 @@ func TestBinaryStopStartRollsBackAfterSwitch(t *testing.T) {
 		{"step 9 fails", `ready:forward) exit 6;;`, "health_failed", "9", "ready", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, layout := range []string{"file", "symlink"} {
+			for _, layout := range stopLayouts {
 				f := newLayoutFixture(t, layout)
 				original := f.read(f.path)
 				_, trace := f.splitUnit(tc.actions, 2)
@@ -320,30 +322,34 @@ func TestBinaryStopStartRecoverBeforeSwitch(t *testing.T) {
 		// A journaled before_start is not replayed: the unchanged build starts.
 		{checkpointBeforeStartSaved, state.BinaryStopped, 1, []string{"start rollback v1.0.0 -", "ready rollback v1.0.0 -", "health rollback v1.0.0 42"}},
 	} {
-		t.Run(string(tc.point), func(t *testing.T) {
-			f := newReleaseFixture(t)
-			f.old()
-			original := f.read(f.path)
-			_, trace := f.splitUnit("", 1)
-			f.interruptUnitAt(tc.point)
-			p := f.state().Pending
-			if p == nil || p.Stop != tc.stop || p.BeforeStartDone != tc.done || p.SwitchComplete {
-				t.Fatalf("wrong journal: %+v", p)
-			}
-			f.follow(3, "", "")
-			f.recoverUnit(1)
-			f.assertUnitRestored(original, "interrupted")
-			f.assertNoWorkFiles()
-			f.assertFailedUnitRecord("8", "interrupted")
-			forward := []string{"gate forward v1.0.0 -", "gate forward v1.0.0 -"}
-			if tc.point != checkpointStopping {
-				forward = append(forward, "stop forward v1.0.0 -")
-			}
-			if tc.done > 0 {
-				forward = append(forward, "before_start forward v1.0.0 b1")
-			}
-			f.assertSteps(trace, p.OpID, append(forward, tc.want...)...)
-		})
+		for _, layout := range stopLayouts {
+			t.Run(string(tc.point)+"/"+layout, func(t *testing.T) {
+				f := newLayoutFixture(t, layout)
+				original := f.read(f.path)
+				_, trace := f.splitUnit("", 1)
+				f.interruptUnitAt(tc.point)
+				p := f.state().Pending
+				if p == nil || p.Stop != tc.stop || p.BeforeStartDone != tc.done || p.SwitchComplete {
+					t.Fatalf("wrong journal: %+v", p)
+				}
+				f.follow(3, "", "")
+				f.recoverUnit(1)
+				f.assertUnitRestored(original, "interrupted")
+				f.assertNoWorkFiles()
+				f.assertFailedUnitRecord("8", "interrupted")
+				forward := []string{"gate forward v1.0.0 -", "gate forward v1.0.0 -"}
+				if tc.point != checkpointStopping {
+					forward = append(forward, "stop forward v1.0.0 -")
+				}
+				if tc.done > 0 {
+					forward = append(forward, "before_start forward v1.0.0 b1")
+				}
+				f.assertSteps(trace, p.OpID, append(forward, tc.want...)...)
+				if layout == "symlink" {
+					assertLinkTarget(t, f.path, oldLinkTarget)
+				}
+			})
+		}
 	}
 	t.Run("verification fails", func(t *testing.T) {
 		f := newReleaseFixture(t)
@@ -376,20 +382,24 @@ func TestBinaryStopStartRecoverAfterSwitch(t *testing.T) {
 		{checkpointRestartReturned, "start_failed", "8", "start", append(started[:5:5], running...)},
 		{checkpointVerifying, "health_failed", "9", "verifying", append(started[:5:5], running...)},
 	} {
-		t.Run(string(tc.point), func(t *testing.T) {
-			f := newReleaseFixture(t)
-			f.old()
-			original := f.read(f.path)
-			_, trace := f.splitUnit("", 1)
-			f.interruptUnitAt(tc.point)
-			opID := f.state().Pending.OpID
-			f.follow(3, "", "")
-			f.recoverUnit(1)
-			f.assertUnitRestored(original, tc.hold)
-			f.assertNoWorkFiles()
-			f.assertFailedUnitRecord(tc.step, tc.name)
-			f.assertSteps(trace, opID, tc.want...)
-		})
+		for _, layout := range stopLayouts {
+			t.Run(string(tc.point)+"/"+layout, func(t *testing.T) {
+				f := newLayoutFixture(t, layout)
+				original := f.read(f.path)
+				_, trace := f.splitUnit("", 1)
+				f.interruptUnitAt(tc.point)
+				opID := f.state().Pending.OpID
+				f.follow(3, "", "")
+				f.recoverUnit(1)
+				f.assertUnitRestored(original, tc.hold)
+				f.assertNoWorkFiles()
+				f.assertFailedUnitRecord(tc.step, tc.name)
+				f.assertSteps(trace, opID, tc.want...)
+				if layout == "symlink" {
+					assertLinkTarget(t, f.path, oldLinkTarget)
+				}
+			})
+		}
 	}
 }
 
