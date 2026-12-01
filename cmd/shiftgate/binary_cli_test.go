@@ -172,38 +172,20 @@ echo private-hook-stderr >&2
 	}
 }
 
-func TestCLIBinaryOrphanRestartRetainsLock(t *testing.T) {
+func binaryCLIWithPendingRestart(t *testing.T, restart string) (cli, state.Store) {
+	t.Helper()
 	c := binaryCLI(t, binaryEntry+`
     unit: {name: tool.service, scope: user}
     restart: [/unused/restart, /unused, "{op_id}"]
 `)
 	dir := filepath.Dir(c.config)
 	t.Setenv("PATH", dir+":/usr/bin:/bin")
-	marker := filepath.Join(dir, "orphan-ready")
-	release := filepath.Join(dir, "orphan-release")
-	parent := exec.Command(binary, "--config", c.config, "recover", "tool")
-	t.Cleanup(func() { _ = os.WriteFile(release, nil, 0o600) })
 	for name, script := range map[string]string{
 		"systemctl": `#!/bin/sh
 printf 'ActiveState=active\nMainPID=45\n'
 `,
-		"restart": `#!/bin/sh
-set -eu
-[ "$2" = 0123456789abcdef ]
-if mkdir "$1/first-restart" 2>/dev/null; then
-    inherited=no
-    if ( : <&3 ) 2>/dev/null; then inherited=yes; fi
-    printf '%s %s\n' "$$" "$inherited" > "$1/orphan-ready.tmp"
-    mv "$1/orphan-ready.tmp" "$1/orphan-ready"
-    i=0
-    while [ ! -e "$1/orphan-release" ] && [ "$i" -lt 300 ]; do
-        /bin/sleep 0.05
-        i=$((i+1))
-    done
-    : > "$1/orphan-done"
-fi
-`,
-		"tool": "#!/bin/sh\necho v1.0.0\n",
+		"restart": restart,
+		"tool":    "#!/bin/sh\necho v1.0.0\n",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o700); err != nil {
 			t.Fatal(err)
@@ -220,6 +202,40 @@ fi
 	}); err != nil {
 		t.Fatal(err)
 	}
+	return c, store
+}
+
+func probeBinaryLock(store state.Store) error {
+	lock, err := os.Open(filepath.Join(store.Dir, "tool", "lock"))
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	return syscall.Flock(int(lock.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+}
+
+func TestCLIBinaryOrphanRestartRetainsLock(t *testing.T) {
+	c, store := binaryCLIWithPendingRestart(t, `#!/bin/sh
+set -eu
+[ "$2" = 0123456789abcdef ]
+if mkdir "$1/first-restart" 2>/dev/null; then
+    inherited=no
+    if ( : <&3 ) 2>/dev/null; then inherited=yes; fi
+    printf '%s %s\n' "$$" "$inherited" > "$1/orphan-ready.tmp"
+    mv "$1/orphan-ready.tmp" "$1/orphan-ready"
+    i=0
+    while [ ! -e "$1/orphan-release" ] && [ "$i" -lt 300 ]; do
+        /bin/sleep 0.05
+        i=$((i+1))
+    done
+    : > "$1/orphan-done"
+fi
+`)
+	dir := filepath.Dir(c.config)
+	marker := filepath.Join(dir, "orphan-ready")
+	release := filepath.Join(dir, "orphan-release")
+	parent := exec.Command(binary, "--config", c.config, "recover", "tool")
+	t.Cleanup(func() { _ = os.WriteFile(release, nil, 0o600) })
 	if err := parent.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -261,18 +277,10 @@ fi
 		t.Fatalf("parent was not SIGKILLed: %v", err)
 	}
 
-	tryLock := func() error {
-		lock, err := os.Open(filepath.Join(store.Dir, "tool", "lock"))
-		if err != nil {
-			return err
-		}
-		defer lock.Close()
-		return syscall.Flock(int(lock.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+	if inherited != "no" {
+		t.Errorf("restart child could see the lock descriptor: %q", inherited)
 	}
-	if inherited != "yes" {
-		t.Errorf("restart child did not have the inherited descriptor: %q", inherited)
-	}
-	if err := tryLock(); !errors.Is(err, syscall.EWOULDBLOCK) {
+	if err := probeBinaryLock(store); !errors.Is(err, syscall.EWOULDBLOCK) {
 		t.Errorf("independent flock while orphan is alive = %v, want EWOULDBLOCK", err)
 	}
 	if code, out := c.run("status", "--json"); code != 0 || !strings.Contains(out, `"locked": true`) {
@@ -290,7 +298,7 @@ fi
 	for {
 		_, err := os.Stat(filepath.Join(dir, "orphan-done"))
 		if err == nil {
-			err = tryLock()
+			err = probeBinaryLock(store)
 			if err == nil {
 				released = true
 				break
@@ -308,6 +316,33 @@ fi
 	}
 	if code, out := c.run("recover", "tool"); code != 1 || !strings.Contains(out, "health_failed") {
 		t.Errorf("recover after orphan exits = %d, %q, want rollback completion", code, out)
+	}
+}
+
+func TestCLIBinaryRestartReleasesLockWithBackgroundChild(t *testing.T) {
+	c, store := binaryCLIWithPendingRestart(t, `#!/bin/sh
+set -eu
+[ "$2" = 0123456789abcdef ]
+/bin/sleep 30 </dev/null >/dev/null 2>&1 &
+printf '%s\n' "$!" > "$1/background-pid"
+`)
+	if code, out := c.run("recover", "tool"); code != 1 || !strings.Contains(out, "health_failed") {
+		t.Fatalf("recover with background child = %d, %q", code, out)
+	}
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(c.config), "background-pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pid int
+	if _, err := fmt.Sscanf(string(data), "%d", &pid); err != nil || pid <= 0 {
+		t.Fatalf("invalid background PID: %q (%v)", data, err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	if err := syscall.Kill(pid, 0); err != nil {
+		t.Fatalf("background child is not alive: %v", err)
+	}
+	if err := probeBinaryLock(store); err != nil {
+		t.Fatalf("independent flock after foreground exit = %v, despite a live background child", err)
 	}
 }
 

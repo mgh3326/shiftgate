@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -98,21 +97,16 @@ func (r *binaryRun) adopt(ctx context.Context) error {
 	return r.save()
 }
 
-func (r *binaryRun) binaryCommand(ctx context.Context, argv []string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	// If Shiftgate is killed, the child keeps other operations out until
-	// it exits. ExtraFiles leaves close-on-exec set in the parent.
-	cmd.ExtraFiles = []*os.File{r.lock.File()}
-	return cmd
-}
-
 func (r *binaryRun) version(ctx context.Context, candidate state.BinaryRelease, opID, phase, previousTag string) (string, error) {
 	argv := r.binaryArgv(r.bin.Version, candidate, opID, phase, previousTag)
-	cmd := r.binaryCommand(ctx, argv)
+	cmd, err := r.supervisedBinaryCommand(argv, r.lock.File(), binaryCommandNormal)
+	if err != nil {
+		return "", fmt.Errorf("version command: %w", err)
+	}
 	cmd.WaitDelay = time.Second
 	var out versionOutput
 	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil {
+	if err := runSupervisedBinaryCommand(ctx, cmd); err != nil {
 		return "", fmt.Errorf("version command: %w", err)
 	}
 	if out.truncated {
@@ -187,7 +181,7 @@ func (g *Gate) runBinary(ctx context.Context, name, op, tag string) (*BinaryResu
 	if p := r.cur.Pending; p != nil {
 		return nil, r.recoveryError("unfinished %s (op %s, phase %s)", p.Op, p.OpID, p.Phase)
 	}
-	r.retryRecords(ctx, name, "")
+	r.retryRecords(ctx, name, "", lock.File())
 	if hold := r.cur.ManualHold; op == "follow" && hold != nil {
 		return r.result(FollowHeld, "", "manual: "+hold.Reason), nil
 	}
@@ -589,7 +583,7 @@ func (r *binaryRun) finish(ctx context.Context, p *state.BinaryIntent) error {
 	}
 	r.removeDownload(p)
 	if !p.RecordHandled {
-		if err := r.deliverOrKeepRecord(context.WithoutCancel(ctx), r.bin.Name, p.OpID, p.Record); err != nil {
+		if err := r.deliverOrKeepRecord(context.WithoutCancel(ctx), r.bin.Name, p.OpID, p.Record, r.lock.File()); err != nil {
 			return r.recoveryError("persist failed record delivery: %v", err)
 		}
 	}

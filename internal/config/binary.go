@@ -13,16 +13,20 @@ import (
 )
 
 type Binary struct {
-	Name          string        `yaml:"name"`
-	Record        RecordSetting `yaml:"record"`
-	GitHub        string        `yaml:"github"`
-	Asset         string        `yaml:"asset"`
-	RequireStatus []string      `yaml:"require_status"`
-	Recheck       *Duration     `yaml:"recheck"`
-	Version       []string      `yaml:"version"`
-	Layout        BinaryLayout  `yaml:"layout"`
-	Keep          *int          `yaml:"keep"`
-	Timeout       *Duration     `yaml:"timeout"`
+	Name          string              `yaml:"name"`
+	Record        RecordSetting       `yaml:"record"`
+	GitHub        string              `yaml:"github"`
+	Asset         string              `yaml:"asset"`
+	RequireStatus []string            `yaml:"require_status"`
+	Recheck       *Duration           `yaml:"recheck"`
+	Version       []string            `yaml:"version"`
+	Layout        BinaryLayout        `yaml:"layout"`
+	Keep          *int                `yaml:"keep"`
+	Timeout       *Duration           `yaml:"timeout"`
+	Unit          *BinaryUnit         `yaml:"unit"`
+	Restart       []string            `yaml:"restart"`
+	Hooks         BinaryHooks         `yaml:"hooks"`
+	HealthWindow  *BinaryHealthWindow `yaml:"health_window"`
 }
 
 type BinaryLayout struct {
@@ -73,7 +77,7 @@ func (b *Binary) UnmarshalYAML(n *yaml.Node) error {
 		for i := 0; i < len(n.Content); i += 2 {
 			key := n.Content[i]
 			switch key.Value {
-			case "name", "record", "github", "asset", "require_status", "recheck", "version", "keep", "timeout":
+			case "name", "record", "github", "asset", "require_status", "recheck", "version", "keep", "timeout", "restart":
 			case "layout":
 				if err := binaryMapping(n.Content[i+1], "layout", "symlink", "file"); err != nil {
 					return err
