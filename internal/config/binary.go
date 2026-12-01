@@ -115,7 +115,7 @@ func (b *Binary) UnmarshalYAML(n *yaml.Node) error {
 
 func validateBinaryKey(name string, value *yaml.Node) error {
 	switch name {
-	case "name", "record", "github", "asset", "require_status", "recheck", "version", "keep", "timeout":
+	case "name", "record", "github", "asset", "require_status", "recheck", "version", "keep", "timeout", "restart":
 		return nil
 	case "<<":
 		var fields map[string]yaml.Node
@@ -147,11 +147,36 @@ func validateBinaryKey(name string, value *yaml.Node) error {
 			}
 		}
 		return nil
-	case "unit", "restart", "stop", "start", "hooks", "health_window":
+	case "unit":
+		return binaryMapping(value, "unit", "", "name", "scope")
+	case "hooks":
+		return binaryMapping(value, "hooks", "before_start", "preflight", "gate", "ready", "health", "after_ready")
+	case "health_window":
+		return binaryMapping(value, "health_window", "", "duration", "interval")
+	case "stop", "start":
 		return fmt.Errorf("line %d: %s is not supported yet", value.Line, name)
 	default:
 		return fmt.Errorf("line %d: unknown binary key %q", value.Line, name)
 	}
+}
+
+func binaryMapping(n *yaml.Node, section, unsupported string, allowed ...string) error {
+	for n.Kind == yaml.AliasNode {
+		n = n.Alias
+	}
+	if n.Kind != yaml.MappingNode {
+		return nil // The typed decoder checks the value shape.
+	}
+	for i := 0; i < len(n.Content); i += 2 {
+		key := n.Content[i]
+		if unsupported != "" && key.Value == unsupported {
+			return fmt.Errorf("line %d: %s.%s is not supported yet", key.Line, section, key.Value)
+		}
+		if !slices.Contains(allowed, key.Value) {
+			return fmt.Errorf("line %d: unknown binary %s key %q", key.Line, section, key.Value)
+		}
+	}
+	return nil
 }
 
 func (b *Binary) defaults() {
@@ -197,6 +222,11 @@ func (b *Binary) validate(bad func(string, ...any)) {
 	if !slices.ContainsFunc(b.Version, func(a string) bool { return strings.Contains(a, "{candidate}") }) {
 		bad("%s: version must contain {candidate}", where)
 	}
+	for _, token := range []string{"{pid}", "{unit}"} {
+		if slices.ContainsFunc(b.Version, func(arg string) bool { return strings.Contains(arg, token) }) {
+			bad("%s: placeholder %s is not valid for version", where, token)
+		}
+	}
 	b.validateLifecycle(where, bad)
 	if b.Recheck.D() < time.Minute || b.Recheck.D() > time.Hour {
 		bad("%s: recheck must be between 1m and 1h", where)
@@ -232,7 +262,7 @@ func (b *Binary) validateLifecycle(where string, bad func(string, ...any)) {
 	}
 	check := func(name string, argv []string, extra string) {
 		absolute := strings.NewReplacer("{candidate}", "/candidate", "{path}", "/installed")
-		if name != "version" && (len(argv) == 0 || !filepath.IsAbs(absolute.Replace(argv[0]))) {
+		if len(argv) == 0 || !filepath.IsAbs(absolute.Replace(argv[0])) {
 			bad("%s: %s must start with an absolute path", where, name)
 		}
 		for _, arg := range argv {
@@ -247,7 +277,6 @@ func (b *Binary) validateLifecycle(where string, bad func(string, ...any)) {
 			}
 		}
 	}
-	check("version", b.Version, "")
 	for i, argv := range b.Hooks.Preflight {
 		check(fmt.Sprintf("hooks.preflight[%d]", i), argv, "")
 	}

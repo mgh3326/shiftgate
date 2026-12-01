@@ -23,7 +23,11 @@ func (g *Gate) recordDir(service string) string {
 
 // deliverOrKeepRecord sends a saved wire payload. A delivery error is
 // recoverable once the same bytes are durable in the retry directory.
-func (g *Gate) deliverOrKeepRecord(ctx context.Context, service, opID string, payload []byte, run *binaryRun) error {
+func (g *Gate) deliverOrKeepRecord(ctx context.Context, service, opID string, payload []byte, binary ...*binaryRun) error {
+	var run *binaryRun
+	if len(binary) != 0 {
+		run = binary[0]
+	}
 	return g.deliverOrKeepRecordAfterError(ctx, service, opID, payload, nil, run)
 }
 
@@ -235,7 +239,7 @@ func (g *Gate) retryServiceRecords(ctx context.Context, svc *config.Service) {
 	if cur != nil && cur.Pending != nil {
 		pendingOp = cur.Pending.OpID
 	}
-	g.retryRecords(ctx, svc.Name, pendingOp)
+	g.retryRecords(ctx, svc.Name, pendingOp, nil)
 }
 
 func (g *Gate) recordsDisabled(name string) bool {
