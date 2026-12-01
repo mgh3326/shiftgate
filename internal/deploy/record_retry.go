@@ -23,7 +23,11 @@ func (g *Gate) recordDir(service string) string {
 
 // deliverOrKeepRecord sends a saved wire payload. A delivery error is
 // recoverable once the same bytes are durable in the retry directory.
-func (g *Gate) deliverOrKeepRecord(ctx context.Context, service, opID string, payload []byte, run *binaryRun) error {
+func (g *Gate) deliverOrKeepRecord(ctx context.Context, service, opID string, payload []byte, binary ...*binaryRun) error {
+	var run *binaryRun
+	if len(binary) != 0 {
+		run = binary[0]
+	}
 	return g.deliverOrKeepRecordAfterError(ctx, service, opID, payload, nil, run)
 }
 
@@ -81,7 +85,7 @@ func (g *Gate) retryRecords(ctx context.Context, service, pendingOp string, run 
 		return
 	}
 	for _, entry := range entries {
-		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") || entry.Name() == pendingOp+".json" {
+		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") || isPendingRecord(entry.Name(), pendingOp) {
 			continue
 		}
 		path := filepath.Join(dir, entry.Name())
@@ -117,7 +121,7 @@ func (g *Gate) retryContainerRecords(ctx context.Context, service, pendingOp str
 		if passCtx.Err() != nil {
 			return
 		}
-		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") || entry.Name() == pendingOp+".json" {
+		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") || isPendingRecord(entry.Name(), pendingOp) {
 			continue
 		}
 		path := filepath.Join(dir, entry.Name())
@@ -131,24 +135,45 @@ func (g *Gate) retryContainerRecords(ctx context.Context, service, pendingOp str
 }
 
 func recordPath(dir, opID string, payload []byte) (string, error) {
-	path := filepath.Join(dir, opID+".json")
-	existing, err := os.ReadFile(path)
-	if os.IsNotExist(err) || (err == nil && bytes.Equal(existing, payload)) {
-		return path, nil
-	}
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.Sum256(payload)
-	path = filepath.Join(dir, opID+"-"+hex.EncodeToString(sum[:])+".json")
-	existing, err = os.ReadFile(path)
-	if err == nil && !bytes.Equal(existing, payload) {
-		return "", fmt.Errorf("record payload key collision for operation %s", opID)
+	legacyPath := filepath.Join(dir, opID+".json")
+	legacy, err := os.ReadFile(legacyPath)
+	if err == nil && bytes.Equal(legacy, payload) {
+		return legacyPath, nil
 	}
 	if err != nil && !os.IsNotExist(err) {
 		return "", err
 	}
+
+	sum := sha256.Sum256(payload)
+	digest := hex.EncodeToString(sum[:])
+	path := filepath.Join(dir, opID+"."+digest[:8]+".json")
+	existing, err := os.ReadFile(path)
+	if err == nil {
+		if bytes.Equal(existing, payload) {
+			return path, nil
+		}
+		path = filepath.Join(dir, opID+"."+digest+".json")
+		existing, err = os.ReadFile(path)
+	}
+	if err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
+	if err == nil && !bytes.Equal(existing, payload) {
+		return "", fmt.Errorf("record payload key collision for operation %s", opID)
+	}
 	return path, nil
+}
+
+func isPendingRecord(name, pendingOp string) bool {
+	if pendingOp == "" {
+		return false
+	}
+	stem := strings.TrimSuffix(name, ".json")
+	opID, _, hasHash := strings.Cut(stem, ".")
+	if !hasHash {
+		opID = stem
+	}
+	return opID == pendingOp
 }
 
 func (g *Gate) lockRecordQueue(ctx context.Context, service string) (*os.File, error) {
@@ -192,7 +217,29 @@ func (g *Gate) retryServiceRecords(ctx context.Context, svc *config.Service) {
 	if svc == nil || bool(svc.Record) {
 		return
 	}
-	g.retryRecords(ctx, svc.Name, "", nil)
+	lock, err := g.Store.LockService(svc.Name)
+	if err != nil {
+		g.logf("%s: lock state to inspect pending record intent: %v", svc.Name, err)
+		return
+	}
+	cur, loadErr := g.Store.Load(svc.Name)
+	unlockErr := lock.Unlock()
+	if errors.Is(loadErr, state.ErrNoState) {
+		loadErr = nil
+	}
+	if loadErr != nil {
+		g.logf("%s: inspect pending record intent: %v", svc.Name, loadErr)
+		return
+	}
+	if unlockErr != nil {
+		g.logf("%s: unlock state after inspecting pending record intent: %v", svc.Name, unlockErr)
+		return
+	}
+	pendingOp := ""
+	if cur != nil && cur.Pending != nil {
+		pendingOp = cur.Pending.OpID
+	}
+	g.retryRecords(ctx, svc.Name, pendingOp, nil)
 }
 
 func (g *Gate) recordsDisabled(name string) bool {
