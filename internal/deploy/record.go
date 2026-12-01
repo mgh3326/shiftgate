@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mgh3326/shiftgate/internal/config"
@@ -75,8 +77,12 @@ func (g *Gate) sendRecord(ctx context.Context, svc *config.Service, swap state.S
 	commandCtx, cancelCommand := context.WithTimeout(ctx, hook.Timeout.D())
 	defer cancelCommand()
 	cmd := exec.CommandContext(commandCtx, hook.Command[0], hook.Command[1:]...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		return terminateRecordProcessGroup(cmd.Process.Pid)
+	}
 	cmd.Stdin = bytes.NewReader(payload)
-	cmd.WaitDelay = time.Second
+	cmd.WaitDelay = 3 * time.Second
 	if err := cmd.Run(); err != nil {
 		if commandCtx.Err() != nil {
 			return fmt.Errorf("timed out after %s", hook.Timeout.D())
@@ -85,6 +91,17 @@ func (g *Gate) sendRecord(ctx context.Context, svc *config.Service, swap state.S
 	}
 	if headErr != nil || previousErr != nil {
 		return fmt.Errorf("could not read an image revision label")
+	}
+	return nil
+}
+
+func terminateRecordProcessGroup(pid int) error {
+	if err := syscall.Kill(-pid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return err
+	}
+	time.Sleep(2 * time.Second)
+	if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return err
 	}
 	return nil
 }
