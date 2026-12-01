@@ -186,11 +186,25 @@ type Service struct {
 	Follow           *Follow `yaml:"follow"`
 }
 
-// Follow requires public GitHub commit statuses before deploying a followed digest.
+// Follow configures eligibility checks and a host command for a followed digest.
 type Follow struct {
-	GitHub        string    `yaml:"github"`
-	RequireStatus []string  `yaml:"require_status"`
-	Recheck       *Duration `yaml:"recheck"`
+	GitHub        string        `yaml:"github"`
+	RequireStatus []string      `yaml:"require_status"`
+	Recheck       *Duration     `yaml:"recheck"`
+	BeforeDeploy  *BeforeDeploy `yaml:"before_deploy"`
+
+	statusKeysPresent bool
+}
+
+// ChecksStatus reports whether the follow configuration selects a status gate.
+func (f *Follow) ChecksStatus() bool {
+	return f != nil && (f.BeforeDeploy == nil || f.statusKeysPresent || f.GitHub != "" || f.RequireStatus != nil)
+}
+
+// BeforeDeploy configures a host command run before deploying a followed digest.
+type BeforeDeploy struct {
+	Command []string  `yaml:"command"`
+	Timeout *Duration `yaml:"timeout"`
 }
 
 // Ports holds the host port of each colour.
@@ -253,7 +267,11 @@ func Load(path string) (*File, error) {
 
 // Parse decodes services.yaml strictly (unknown keys are errors).
 func Parse(b []byte) (*File, error) {
-	if err := validateRecordOverrides(b); err != nil {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(b, &doc); err != nil {
+		return nil, fmt.Errorf("services.yaml: %w", err)
+	}
+	if err := validateRecordOverrides(&doc); err != nil {
 		return nil, fmt.Errorf("services.yaml: %w", err)
 	}
 	var f File
@@ -273,6 +291,9 @@ func Parse(b []byte) (*File, error) {
 		}
 		bin.defaults()
 	}
+	if err := f.readFollowStatusKeys(&doc); err != nil {
+		return nil, fmt.Errorf("services.yaml: %w", err)
+	}
 	f.defaults()
 	if err := f.validate(); err != nil {
 		return nil, fmt.Errorf("services.yaml: %w", err)
@@ -280,11 +301,31 @@ func Parse(b []byte) (*File, error) {
 	return &f, nil
 }
 
-func validateRecordOverrides(b []byte) error {
-	var doc yaml.Node
-	if err := yaml.Unmarshal(b, &doc); err != nil {
+// readFollowStatusKeys distinguishes omitted keys from explicit blank or null
+// values. The typed decode above still enforces the schema, and decoding the
+// key nodes handles YAML aliases and merges with the decoder's normal rules.
+func (f *File) readFollowStatusKeys(doc *yaml.Node) error {
+	var keys struct {
+		Services []struct {
+			Follow struct {
+				GitHub        yaml.Node `yaml:"github"`
+				RequireStatus yaml.Node `yaml:"require_status"`
+				Recheck       yaml.Node `yaml:"recheck"`
+			} `yaml:"follow"`
+		} `yaml:"services"`
+	}
+	if err := doc.Decode(&keys); err != nil {
 		return err
 	}
+	for i, service := range keys.Services {
+		if follow := f.Services[i].Follow; follow != nil {
+			follow.statusKeysPresent = !service.Follow.GitHub.IsZero() || !service.Follow.RequireStatus.IsZero() || !service.Follow.Recheck.IsZero()
+		}
+	}
+	return nil
+}
+
+func validateRecordOverrides(doc *yaml.Node) error {
 	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
 		return nil
 	}
@@ -369,9 +410,15 @@ func (f *File) defaults() {
 	def(&h.Timeouts.Server, time.Minute)
 	def(&h.Timeouts.HTTPRequest, 10*time.Second)
 	for _, s := range f.Services {
-		if s.Follow != nil && s.Follow.Recheck == nil {
-			recheck := Duration(5 * time.Minute)
-			s.Follow.Recheck = &recheck
+		if follow := s.Follow; follow != nil {
+			if follow.Recheck == nil {
+				recheck := Duration(5 * time.Minute)
+				follow.Recheck = &recheck
+			}
+			if hook := follow.BeforeDeploy; hook != nil && hook.Timeout == nil {
+				timeout := Duration(5 * time.Minute)
+				hook.Timeout = &timeout
+			}
 		}
 		if s.Mode == "" {
 			s.Mode = "http"
@@ -588,22 +635,32 @@ func (f *File) validate() error {
 			if s.Static() {
 				bad("%s: a static upstream cannot set follow", where)
 			}
-			if !ValidGitHubRepo(follow.GitHub) {
-				bad("%s: follow.github must be a valid GitHub owner/repo", where)
-			}
-			if slices.ContainsFunc(s.RunArgs, isPlatformFlag) {
-				bad("%s: follow.require_status cannot be combined with --platform: the status check inspects the host's variant", where)
-			}
-			if len(follow.RequireStatus) == 0 {
-				bad("%s: follow.require_status must not be empty", where)
-			}
-			for _, status := range follow.RequireStatus {
-				if !followContextRE.MatchString(status) {
-					bad("%s: follow.require_status context %q must match %s", where, status, followContextRE)
+			if follow.ChecksStatus() {
+				if !ValidGitHubRepo(follow.GitHub) {
+					bad("%s: follow.github must be a valid GitHub owner/repo", where)
+				}
+				if slices.ContainsFunc(s.RunArgs, isPlatformFlag) {
+					bad("%s: follow.require_status cannot be combined with --platform: the status check inspects the host's variant", where)
+				}
+				if len(follow.RequireStatus) == 0 {
+					bad("%s: follow.require_status must not be empty", where)
+				}
+				for _, status := range follow.RequireStatus {
+					if !followContextRE.MatchString(status) {
+						bad("%s: follow.require_status context %q must match %s", where, status, followContextRE)
+					}
+				}
+				if recheck := follow.Recheck.D(); recheck < time.Minute || recheck > time.Hour {
+					bad("%s: follow.recheck must be between 1m and 1h", where)
 				}
 			}
-			if recheck := follow.Recheck.D(); recheck < time.Minute || recheck > time.Hour {
-				bad("%s: follow.recheck must be between 1m and 1h", where)
+			if hook := follow.BeforeDeploy; hook != nil {
+				if len(hook.Command) == 0 || !filepath.IsAbs(hook.Command[0]) {
+					bad("%s: follow.before_deploy.command must start with an absolute path", where)
+				}
+				if timeout := hook.Timeout.D(); timeout < 10*time.Second || timeout > 30*time.Minute {
+					bad("%s: follow.before_deploy.timeout must be between 10s and 30m", where)
+				}
 			}
 		}
 		if s.Static() {

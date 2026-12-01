@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -85,7 +84,7 @@ func (g *Gate) sendRecord(ctx context.Context, svc *config.Service, swap state.S
 	if err != nil {
 		return err
 	}
-	if err := g.deliverOrKeepRecordAfterError(ctx, svc.Name, swap.OpID, payload, commandErr, nil); err != nil {
+	if err := g.deliverOrKeepRecordAfterError(ctx, svc.Name, swap.OpID, payload, commandErr); err != nil {
 		return err
 	}
 	if headErr != nil || previousErr != nil {
@@ -95,29 +94,35 @@ func (g *Gate) sendRecord(ctx context.Context, svc *config.Service, swap state.S
 }
 
 func runRecordCommand(ctx context.Context, hook *config.Record, payload []byte) error {
-	commandCtx, cancelCommand := context.WithTimeout(ctx, hook.Timeout.D())
+	_, err := runHostCommand(ctx, hook.Command, hook.Timeout.D(), bytes.NewReader(payload))
+	return err
+}
+
+// runHostCommand uses a process group so cancellation reaches descendants,
+// with stdout and stderr discarded by os/exec.
+func runHostCommand(ctx context.Context, argv []string, timeout time.Duration, stdin io.Reader) (int, error) {
+	commandCtx, cancelCommand := context.WithTimeout(ctx, timeout)
 	defer cancelCommand()
 	readyRead, readyWrite, err := os.Pipe()
 	if err != nil {
-		return err
+		return 127, err
 	}
 	defer readyRead.Close()
-	commandArgs := append([]string{"-c", recordCommandWrapper, "shiftgate-record", hook.Command[0]}, hook.Command[1:]...)
+	commandArgs := append([]string{"-c", hostCommandWrapper, "shiftgate-host-command"}, argv...)
 	cmd := exec.CommandContext(commandCtx, "/bin/sh", commandArgs...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.ExtraFiles = []*os.File{readyWrite}
 	ready := make(chan struct{})
 	var readyErr error
-	cleanup := commandGroupCleanup(cmd)
 	cmd.Cancel = func() error {
 		<-ready
 		if readyErr != nil {
 			return readyErr
 		}
-		return cleanup()
+		return terminateRecordProcessGroup(cmd.Process.Pid)
 	}
-	cmd.Stdin = bytes.NewReader(payload)
-	cmd.WaitDelay = recordStdinWaitDelay
+	cmd.Stdin = stdin
+	cmd.WaitDelay = 3 * time.Second
 	go func() {
 		var signal [1]byte
 		_, readyErr = io.ReadFull(readyRead, signal[:])
@@ -125,61 +130,37 @@ func runRecordCommand(ctx context.Context, hook *config.Record, payload []byte) 
 	}()
 	if err := cmd.Start(); err != nil {
 		readyWrite.Close()
-		return err
+		return 127, err
 	}
 	readyWrite.Close()
-	if err := waitRecordCommand(cmd, cleanup); err != nil {
+	if err := cmd.Wait(); err != nil {
+		if errors.Is(err, exec.ErrWaitDelay) {
+			if cleanupErr := terminateRecordProcessGroup(cmd.Process.Pid); cleanupErr != nil {
+				return 1, fmt.Errorf("terminate record process group after stdin wait: %w", cleanupErr)
+			}
+		}
 		if commandCtx.Err() != nil {
 			if errors.Is(commandCtx.Err(), context.DeadlineExceeded) {
-				return fmt.Errorf("timed out after %s", hook.Timeout.D())
+				return 124, fmt.Errorf("timed out after %s", timeout)
 			}
-			return commandCtx.Err()
+			return 1, commandCtx.Err()
 		}
-		return err
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return exitErr.ExitCode(), err
+		}
+		return 1, err
 	}
-	return nil
+	return 0, nil
 }
 
-func (g *Gate) runRecordHook(ctx context.Context, hook *config.Record, payload []byte, lock *os.File) error {
-	if lock == nil {
-		return runRecordCommand(ctx, hook, payload)
-	}
-	commandCtx, cancel := context.WithTimeout(ctx, hook.Timeout.D())
-	defer cancel()
-
-	cmd, err := g.supervisedBinaryCommand(commandCtx, hook.Command, lock, binaryCommandRecord, len(payload))
-	if err != nil {
-		return err
-	}
-	cmd.Stdin = bytes.NewReader(payload)
-	err = runSupervisedBinaryCommand(commandCtx, cmd)
-	if errors.Is(err, context.DeadlineExceeded) {
-		return fmt.Errorf("timed out after %s", hook.Timeout.D())
-	}
-	return err
-}
-
-const recordCommandWrapper = `
+const hostCommandWrapper = `
 trap 'while :; do sleep 1; done' TERM
 printf x >&3
 exec 3>&-
 "$@"
 exit $?
 `
-
-func commandGroupCleanup(cmd *exec.Cmd) func() error {
-	return sync.OnceValue(func() error {
-		return terminateRecordProcessGroup(cmd.Process.Pid)
-	})
-}
-
-func waitRecordCommand(cmd *exec.Cmd, cleanup func() error) error {
-	err := cmd.Wait()
-	if cleanupErr := cleanup(); cleanupErr != nil {
-		return errors.Join(err, fmt.Errorf("terminate record process group: %w", cleanupErr))
-	}
-	return err
-}
 
 func terminateRecordProcessGroup(pid int) error {
 	if err := syscall.Kill(-pid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"os"
 
+	"github.com/mgh3326/shiftgate/internal/config"
+
 	"github.com/mgh3326/shiftgate/internal/registry"
 	"github.com/mgh3326/shiftgate/internal/state"
 )
@@ -58,7 +60,8 @@ func (g *Gate) Follow(ctx context.Context, name, tag string) (*FollowResult, err
 		}
 		return manualFollowResult(name, tag, cur.ManualHold), nil
 	}
-	if svc.Follow != nil && os.Getenv("DOCKER_DEFAULT_PLATFORM") != "" {
+	checksStatus := svc.Follow.ChecksStatus()
+	if checksStatus && os.Getenv("DOCKER_DEFAULT_PLATFORM") != "" {
 		return nil, fail(CodeConfig, "follow.require_status needs DOCKER_DEFAULT_PLATFORM unset: inspection and docker run must select the same image")
 	}
 	if g.Registry == nil {
@@ -90,37 +93,80 @@ func (g *Gate) Follow(ctx context.Context, name, tag string) (*FollowResult, err
 		return manualFollowResult(name, tag, cur.ManualHold), nil
 	}
 	res := &FollowResult{Service: name, Tag: tag, Digest: digest}
-	if cur.Gate != nil && cur.Gate.Digest != digest {
+	var hook *config.BeforeDeploy
+	if svc.Follow != nil {
+		hook = svc.Follow.BeforeDeploy
+	}
+	upToDate := cur.Active != nil && cur.Active.Digest == digest
+	held := cur.Hold != nil && cur.Hold.Digest == digest
+	clearGate := cur.Gate != nil && cur.Gate.Digest != digest
+	releasedHold := cur.Hold
+	saveClearedGate := func() error {
+		// Clearing the gate alone must preserve the committed hold.
+		cleared := *cur
+		cleared.Hold = releasedHold
+		if err := g.Store.Save(&cleared); err != nil {
+			return fail(CodeFailed, "clear follow gate: %v", err)
+		}
+		return nil
+	}
+	if clearGate {
 		cur.Gate = nil
-		if err := g.Store.Save(cur); err != nil {
-			return nil, fail(CodeFailed, "clear follow gate: %v", err)
+		// Keep the committed state intact until an eligible hook succeeds.
+		if hook == nil || upToDate || held {
+			if err := saveClearedGate(); err != nil {
+				return nil, err
+			}
 		}
 	}
-	if cur.Active != nil && cur.Active.Digest == digest {
+	if upToDate {
 		res.Action = FollowUpToDate
 		return res, nil
 	}
-	if h := cur.Hold; h != nil && h.Digest == digest {
-		res.Action, res.Hold = FollowHeld, h
+	if held {
+		res.Action, res.Hold = FollowHeld, cur.Hold
 		return res, nil
 	}
-	releaseHold := cur.Hold != nil
-	if releaseHold {
-		// A new digest ends the hold, including when it is still waiting.
-		g.logf("%s: %s:%s moved past held %s; releasing the hold", name, svc.Image, tag, short(cur.Hold.Digest))
-		cur.Hold = nil
+	logHoldRelease := func() {
+		if releasedHold != nil {
+			g.logf("%s: %s:%s moved past held %s; releasing the hold", name, svc.Image, tag, short(releasedHold.Digest))
+		}
 	}
-	if svc.Follow != nil {
-		reason, err := g.followStatus(ctx, ss, digest, releaseHold)
+	// A new digest ends the hold when it waits or proceeds to deploy.
+	cur.Hold = nil
+	if hook == nil {
+		logHoldRelease()
+	}
+	if checksStatus {
+		reason, err := g.followStatus(ctx, ss, digest, releasedHold != nil)
 		if err != nil {
+			if hook != nil && clearGate {
+				if saveErr := saveClearedGate(); saveErr != nil {
+					return nil, saveErr
+				}
+			}
 			return nil, err
 		}
 		if reason != "" {
+			if hook != nil {
+				logHoldRelease()
+			}
 			res.Action, res.Reason = FollowWaiting, reason
 			return res, nil
 		}
 	}
-	dres, err := g.deployLocked(ctx, ss, digest, svc.Follow != nil)
+	if hook != nil {
+		if rc, err := runHostCommand(ctx, hook.Command, hook.Timeout.D(), nil); err != nil {
+			return nil, fail(CodeFailed, "follow %s: before_deploy failed (rc %d); not deploying %s this tick", name, rc, short(digest))
+		}
+		if clearGate {
+			if err := saveClearedGate(); err != nil {
+				return nil, err
+			}
+		}
+		logHoldRelease()
+	}
+	dres, err := g.deployLocked(ctx, ss, digest, checksStatus)
 	if err != nil {
 		if ExitCode(err) == CodeFailed && holdResults[ss.aborted] && ctx.Err() == nil {
 			// Do not retry the same failing image (and its pre_deploy) on
