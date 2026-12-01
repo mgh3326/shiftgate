@@ -91,6 +91,11 @@ func TestRecordHelper(t *testing.T) {
 		os.Exit(0)
 	}
 	if mode == "wait" {
+		if len(args) > 3 {
+			if err := os.WriteFile(args[3], []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if err := os.WriteFile(output, []byte("started"), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -192,9 +197,10 @@ func TestRecordCancellationStopsHook(t *testing.T) {
 		t.Fatal(err)
 	}
 	marker := filepath.Join(t.TempDir(), "started")
+	pidFile := filepath.Join(t.TempDir(), "hook.pid")
 	timeout := config.Duration(5 * time.Second)
 	h.cfg.Record = &config.Record{
-		Command: []string{exe, "-test.run=^TestRecordHelper$", "--", "wait", h.store.Dir, marker},
+		Command: []string{exe, "-test.run=^TestRecordHelper$", "--", "wait", h.store.Dir, marker, pidFile},
 		Target:  "oci", Timeout: &timeout,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -205,6 +211,14 @@ func TestRecordCancellationStopsHook(t *testing.T) {
 		done <- err
 	}()
 	waitForFile(t, marker)
+	pidBytes, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("hook pid file: %v", err)
+	}
+	pid, err := strconv.Atoi(string(pidBytes))
+	if err != nil {
+		t.Fatalf("hook pid %q: %v", pidBytes, err)
+	}
 	cancel()
 	select {
 	case err := <-done:
@@ -214,6 +228,7 @@ func TestRecordCancellationStopsHook(t *testing.T) {
 	case <-time.After(4 * time.Second):
 		t.Fatal("deploy did not return after hook cancellation")
 	}
+	assertProcessGone(t, pid)
 }
 
 func TestRecordWaitDelayKillsGrandchild(t *testing.T) {

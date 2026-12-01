@@ -168,13 +168,21 @@ run_file "$tmp/payload-t1.json" "$tmp/run-t1" &
 pid_t1=$!
 wait "$pid_t"
 wait "$pid_t1"
-[[ -f "$FAKE_STORE/deploy_web_20261201T105322Z" ]]
-[[ -f "$FAKE_STORE/deploy_web_20261201T105323Z" ]]
+[[ -f "$FAKE_STORE/deploy_web_20261201T105322Z" && -f "$FAKE_STORE/deploy_web_20261201T105323Z" ]] || {
+  printf 'concurrent T/T+1 runs did not create three distinct keys\n' >&2
+  exit 1
+}
 if cmp -s "$tmp/payload-t.json" "$FAKE_STORE/deploy_web_20261201T105322Z"; then
-  cmp -s "$tmp/payload-t1.json" "$FAKE_STORE/deploy_web_20261201T105323Z"
+  cmp -s "$tmp/payload-t1.json" "$FAKE_STORE/deploy_web_20261201T105323Z" || {
+    printf 'concurrent run bodies do not match their keys\n' >&2
+    exit 1
+  }
 else
-  cmp -s "$tmp/payload-t1.json" "$FAKE_STORE/deploy_web_20261201T105322Z"
-  cmp -s "$tmp/payload-t.json" "$FAKE_STORE/deploy_web_20261201T105323Z"
+  cmp -s "$tmp/payload-t1.json" "$FAKE_STORE/deploy_web_20261201T105322Z" &&
+    cmp -s "$tmp/payload-t.json" "$FAKE_STORE/deploy_web_20261201T105323Z" || {
+    printf 'concurrent run bodies do not match their keys\n' >&2
+    exit 1
+  }
 fi
 [[ $(grep -c '^put:' "$FAKE_CALLS") -eq 2 ]]
 [[ -f "$FAKE_STORE/deploy_web_20261201T105321Z" ]]

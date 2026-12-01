@@ -39,11 +39,11 @@ type deployRecord struct {
 // finishRecorded runs after the last state write, including any follow hold.
 func (g *Gate) finishRecorded(ctx context.Context, ss *session, operation string) {
 	ss.release()
-	recordCtx := ctx
-	if ctx.Err() != nil {
-		recordCtx = context.WithoutCancel(ctx)
-	}
 	for _, swap := range ss.records {
+		recordCtx := ctx
+		if ctx.Err() != nil {
+			recordCtx = context.WithoutCancel(ctx)
+		}
 		if err := g.sendRecord(recordCtx, ss.svc, swap, operation); err != nil {
 			reason := strings.NewReplacer("\n", " ", "\r", " ").Replace(err.Error())
 			g.logf("%s: record command failed (the operation result stands): %s", ss.svc.Name, reason)
