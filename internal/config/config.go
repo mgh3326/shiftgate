@@ -290,7 +290,7 @@ func Parse(b []byte) (*File, error) {
 	if err := yaml.Unmarshal(b, &doc); err != nil {
 		return nil, fmt.Errorf("services.yaml: %w", err)
 	}
-	if err := validateRecordOverrides(&doc); err != nil {
+	if err := validateNullServiceRecordOverrides(&doc); err != nil {
 		return nil, fmt.Errorf("services.yaml: %w", err)
 	}
 	var f File
@@ -344,7 +344,9 @@ func (f *File) readFollowStatusKeys(doc *yaml.Node) error {
 	return nil
 }
 
-func validateRecordOverrides(doc *yaml.Node) error {
+// yaml.v3 skips UnmarshalYAML for null nodes, so explicitly pass an effective
+// service record null to RecordSetting after merge-key resolution.
+func validateNullServiceRecordOverrides(doc *yaml.Node) error {
 	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
 		return nil
 	}
