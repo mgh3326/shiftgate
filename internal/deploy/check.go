@@ -225,18 +225,18 @@ func (g *Gate) heal(ctx context.Context, svc *config.Service, seen *state.State,
 	g.logf("%s: heal: restarting %s (%s)", svc.Name, name, r.Reason)
 	if err := g.Docker.Restart(ctx, name, svc.StopTimeout.D()); err != nil {
 		cause := fmt.Errorf("restart %s: %w", name, err)
-		g.audit(svc, op, "failed", cause, []string{r.Reason})
+		g.audit(ss, op, "failed", cause, []string{r.Reason})
 		r.Reason += "; heal failed: " + cause.Error()
 		return r
 	}
 	kind, reason := g.probeActive(ctx, svc, act, true)
 	if kind != "" {
 		cause := errors.New(reason)
-		g.audit(svc, op, "failed", cause, []string{r.Reason})
+		g.audit(ss, op, "failed", cause, []string{r.Reason})
 		r.Kind, r.Reason = kind, fmt.Sprintf("%s; restarted %s once, still failing: %s", r.Reason, name, reason)
 		return r
 	}
-	g.audit(svc, op, "ok", nil, []string{r.Reason})
+	g.audit(ss, op, "ok", nil, []string{r.Reason})
 	r.Healed, r.HealedFrom, r.Kind, r.Reason = true, r.Reason, "", ""
 	return r
 }

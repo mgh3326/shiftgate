@@ -156,9 +156,10 @@ func (g *Gate) blueGreen(name string) (*config.Service, error) {
 
 // session holds the locks and state of one operation.
 type session struct {
-	svc   *config.Service
-	cur   *state.State
-	locks []*state.Lock
+	svc     *config.Service
+	cur     *state.State
+	locks   []*state.Lock
+	records []state.SwapRecord
 	// aborted is the recorded result of an operation abort ended (and its
 	// op id), so callers can tell an aborted operation from a refusal.
 	aborted, abortedOp string
@@ -248,7 +249,7 @@ func (g *Gate) Deploy(ctx context.Context, name, digest string) (*Result, error)
 	if err != nil {
 		return nil, err
 	}
-	defer ss.release()
+	defer g.finishRecorded(ctx, ss, "deploy")
 	if err := g.requirePending(ss); err != nil {
 		return nil, err
 	}
@@ -329,7 +330,7 @@ func (g *Gate) Rollback(ctx context.Context, name string) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer ss.release()
+	defer g.finishRecorded(ctx, ss, "rollback")
 	if err := g.requirePending(ss); err != nil {
 		return nil, err
 	}
@@ -410,12 +411,12 @@ func (g *Gate) abort(ss *session, result string, cause error, stopTarget bool) e
 	if err := g.Store.Save(cur); err != nil {
 		return fail(CodeRecovery, "%s: %v; and clearing the intent failed: %v", result, cause, err)
 	}
-	g.audit(svc, op, result, cause, nil)
+	g.audit(ss, op, result, cause, nil)
 	return fail(CodeFailed, "%s %s: %s: %v (the previous colour keeps serving)", op.Op, svc.Name, result, cause)
 }
 
-func (g *Gate) audit(svc *config.Service, op *state.Intent, result string, cause error, warnings []string) {
-	r := state.SwapRecord{Time: g.now(), OpID: op.OpID, Service: svc.Name, Op: op.Op,
+func (g *Gate) audit(ss *session, op *state.Intent, result string, cause error, warnings []string) {
+	r := state.SwapRecord{Time: g.now(), OpID: op.OpID, Service: ss.svc.Name, Op: op.Op,
 		ToColor: op.To.Color, ToDigest: op.To.Digest, Result: result, Warnings: warnings, OpLog: op.OpLog, PullReport: op.PullReport}
 	if op.From != nil {
 		r.FromColor, r.FromDigest = op.From.Color, op.From.Digest
@@ -424,7 +425,9 @@ func (g *Gate) audit(svc *config.Service, op *state.Intent, result string, cause
 		r.Error = cause.Error()
 	}
 	if err := g.Store.AppendSwap(r); err != nil {
-		g.logf("%s: swap log append failed (the operation result stands): %v", svc.Name, err)
+		g.logf("%s: swap log append failed (the operation result stands): %v", ss.svc.Name, err)
+	} else if g.Cfg.Record != nil && op.Op != healAuditOp {
+		ss.records = append(ss.records, r)
 	}
 }
 
@@ -559,14 +562,14 @@ func (g *Gate) compensate(ctx context.Context, ss *session, cause error) error {
 		old := string(op.From.Color)
 		_ = g.Router.SetState(ctx, be, old, "ready")
 		if st, ok := g.waitState(ctx, be, old, haproxy.ServerState.Serving); !ok {
-			g.audit(svc, op, "recovery_required", cause, []string{"old colour not proven serving: " + st.String()})
+			g.audit(ss, op, "recovery_required", cause, []string{"old colour not proven serving: " + st.String()})
 			return fail(CodeRecovery, "%s %s: flip failed (%v) and %s is not proven serving (%s); both containers kept, run `shiftgate recover %s`",
 				op.Op, svc.Name, cause, old, st, svc.Name)
 		}
 	}
 	_ = g.Router.SetState(ctx, be, target, "maint")
 	if st, ok := g.waitState(ctx, be, target, haproxy.ServerState.Maint); !ok {
-		g.audit(svc, op, "recovery_required", cause, []string{"target not proven in maintenance: " + st.String()})
+		g.audit(ss, op, "recovery_required", cause, []string{"target not proven in maintenance: " + st.String()})
 		return fail(CodeRecovery, "%s %s: flip failed (%v) and %s could not be put back in maintenance (%s); run `shiftgate recover %s`",
 			op.Op, svc.Name, cause, target, st, svc.Name)
 	}
@@ -613,7 +616,7 @@ func (g *Gate) commit(ctx context.Context, ss *session) (*Result, error) {
 	for _, w := range res.Warnings {
 		g.logf("%s: warning: %s", svc.Name, w)
 	}
-	g.audit(svc, op, "ok", nil, res.Warnings)
+	g.audit(ss, op, "ok", nil, res.Warnings)
 	return res, nil
 }
 
@@ -688,7 +691,7 @@ func (g *Gate) Recover(ctx context.Context, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer ss.release()
+	defer g.finishRecorded(ctx, ss, "recover")
 	svc, op := ss.svc, ss.cur.Pending
 	if op == nil {
 		return "nothing to recover", nil

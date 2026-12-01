@@ -122,6 +122,10 @@ state_dir: /var/lib/shiftgate      # state.json, swaps.log and locks per service
 keep_digests: 3                    # prune keeps this many recent promoted digests per service
 pull_warn_share: 0.8               # warn when over 80% of image layers are new
 log: {max_size: 10m, max_file: 3}  # json-file log limits of every container (default 10m x 3)
+record:                            # optional deploy record hook
+  command: ["/usr/local/bin/shiftgate-record-hk"]  # argv; first entry must be absolute
+  target: oci                      # required; [a-z0-9][a-z0-9-]*
+  timeout: 30s                     # default 30s; allowed range 1s–5m
 haproxy:
   config: /etc/haproxy/haproxy.cfg # generated file (shiftgate owns it)
   socket: /run/haproxy/admin.sock  # admin socket shiftgate dials
@@ -168,6 +172,37 @@ services:
 `--network`, `-p`, `--env-file`, `-e`, `--restart`, `-d`, `--rm`,
 `--privileged`, `--entrypoint`, `--cap-add`, `--log-driver`, `--log-opt` and
 similar.
+
+## Deploy records
+
+When `record` is configured, shiftgate runs its command directly once for
+each swap log entry from `deploy`, `rollback`, `recover` or a `follow` deploy.
+The command receives one JSON object on stdin followed by EOF, after state
+is saved, the swap log is appended and the service lock is released.
+The command's stdout and stderr are discarded. Hook failures produce a
+warning on shiftgate's stderr and preserve the operation result.
+
+| Field | Value |
+| --- | --- |
+| `approval_ref` | `null` |
+| `deployed_at` | Swap log timestamp in UTC RFC 3339. |
+| `deployed_ref` | Service image pinned to the target digest, `<image>@<to digest>`. |
+| `failed_step` | Swap log result on failure, such as `unhealthy` or `pull_failed`, otherwise `null`. |
+| `failed_step_name` | Swap log error text on failure when available, otherwise `null`. |
+| `head_sha` | Target image's `org.opencontainers.image.revision` label if it is 40 hexadecimal characters, otherwise `null`. |
+| `included_prs` | `[]` |
+| `job_id` | `null` |
+| `previous_ref` | The same revision label from the source slot's image when available and valid, otherwise `null`. |
+| `release` | `null` |
+| `result` | `success` for swap log result `ok`, otherwise `failure`. |
+| `schema` | `deploy-record/v0` |
+| `service` | Service name. |
+| `source` | `shiftgate <op> op <op_id>` using `deploy`, `rollback`, `recover` or `follow`. |
+| `target` | The configured `record.target`. |
+
+The [example hook](examples/record/hk-record.sh) uses `jq` and `handoffkeep`
+to store the original payload under `deploy/<service>/<UTC yyyymmddThhmmssZ>`.
+Install it at the absolute path configured in `record.command` and make it executable.
 
 ## Image layout and pull reports
 
