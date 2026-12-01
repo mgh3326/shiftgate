@@ -74,6 +74,10 @@ func (h *harness) configureRecord(mode string) string {
 	}
 	output := filepath.Join(h.t.TempDir(), "records")
 	timeout := config.Duration(time.Second)
+	if mode == "capture" {
+		// The re-exec test binary has a one-second exit delay under -race.
+		timeout = config.Duration(5 * time.Second)
+	}
 	h.cfg.Record = &config.Record{
 		Command: []string{exe, "-test.run=^TestRecordHelper$", "--", mode, h.store.Dir, output},
 		Target:  "oci", Timeout: &timeout,
