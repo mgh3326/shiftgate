@@ -2,9 +2,9 @@ package deploy
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
-	"path/filepath"
 
 	"github.com/mgh3326/shiftgate/internal/state"
 )
@@ -16,8 +16,19 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 	}
 	defer lock.Unlock()
 	p := r.cur.Pending
-	if p != nil && p.InstallPath != filepath.Clean(r.bin.Layout.File) {
-		return nil, r.recoveryError("layout.file changed since op %s (recorded %q, configured %q)", p.OpID, p.InstallPath, r.bin.Layout.File)
+	if p != nil || len(r.cur.Kept) != 0 {
+		r.path, err = resolveBinaryPath(r.bin.Layout.File)
+		if err != nil {
+			return nil, r.recoveryError("resolve layout.file: %v", err)
+		}
+	}
+	if p != nil {
+		if p.InstallPath != r.path {
+			return nil, r.recoveryError("layout.file changed since op %s (recorded %q, configured %q)", p.OpID, p.InstallPath, r.path)
+		}
+		if id, err := hex.DecodeString(p.OpID); err != nil || len(id) != 8 {
+			return nil, r.recoveryError("invalid operation ID %q", p.OpID)
+		}
 	}
 	pendingOp := ""
 	if p != nil && !p.RecordHandled {
@@ -39,14 +50,14 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 	}
 	switch p.Phase {
 	case state.BinaryStaging:
-		return nil, r.abortBeforeSwitch(ctx, p, "interrupted", "7", "staging", errors.New("staging interrupted"))
+		return nil, r.finishFailure(ctx, p, "interrupted", "7", "staging", errors.New("staging interrupted"))
 	case state.BinaryStarting:
 		sum, err := binaryDigest(p.InstallPath)
 		if err != nil {
 			return nil, r.recoveryError("identify installed file: %v", err)
 		}
 		if (p.Previous == nil && sum == "") || (p.Previous != nil && sum == p.Previous.SHA256) {
-			return nil, r.abortBeforeSwitch(ctx, p, "interrupted", "8", "switch", errors.New("switch interrupted"))
+			return nil, r.finishFailure(ctx, p, "interrupted", "8", "switch", errors.New("switch interrupted"))
 		}
 		if sum != p.Candidate.SHA256 {
 			return nil, r.recoveryError("installed file matches neither side of the switch")
@@ -68,15 +79,6 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 	default:
 		return nil, r.recoveryError("unknown phase %q", p.Phase)
 	}
-}
-
-func (r *binaryRun) abortBeforeSwitch(ctx context.Context, p *state.BinaryIntent, reason, step, name string, cause error) error {
-	if p.CreatedTarget {
-		if err := removeSyncedFile(p.InstallPath + ".new"); err != nil {
-			return r.recoveryError("remove staged file after %s: %v", reason, err)
-		}
-	}
-	return r.finishFailure(ctx, p, reason, step, name, cause)
 }
 
 func (r *binaryRun) finishFailure(ctx context.Context, p *state.BinaryIntent, reason, step, name string, cause error) error {
@@ -144,9 +146,9 @@ func (r *binaryRun) restorePrevious(ctx context.Context, p *state.BinaryIntent) 
 	if sum != p.Previous.SHA256 && sum != p.Candidate.SHA256 {
 		return errors.New("installed file changed before restore")
 	}
-	if err := r.ensureStaged(ctx, files, p, *p.Previous); err != nil {
+	if err := r.ensureStaged(ctx, files, p, *p.Previous, "restore"); err != nil {
 		return fmt.Errorf("stage previous binary: %w", err)
 	}
-	_, err = files.activate(ctx, p.Previous.SHA256)
+	_, err = files.activate(ctx, p.Previous.SHA256, stageWorkPath(p, "restore"))
 	return err
 }

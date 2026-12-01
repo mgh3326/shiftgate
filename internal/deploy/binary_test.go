@@ -659,7 +659,11 @@ func TestBinaryRecoverRepairsIncompleteStagedMode(t *testing.T) {
 	if err := f.gate.Store.SaveBinary("tool", s); err != nil {
 		t.Fatal(err)
 	}
-	f.write(f.path+".new", f.assets["v1.0.0"], 0o600)
+	work := stageWorkPath(s.Pending, "restore")
+	f.write(work, f.assets["v1.0.0"], 0o600)
+	if err := os.Link(work, f.path+".new"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := f.gate.RecoverBinary(t.Context(), "tool"); ExitCode(err) != 1 {
 		t.Fatalf("recover = %v, want exit 1", err)
 	}
@@ -734,5 +738,49 @@ func TestBinarySameTagDeployPreservesInstalledBuild(t *testing.T) {
 	}
 	if s := f.state(); s.InstalledSHA256 != testSum(original) || s.Pending != nil {
 		t.Fatalf("same-tag replacement changed committed identity: %+v", s)
+	}
+}
+
+func TestBinaryRecoverPreservesForeignStageAfterCreateRace(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.old()
+	crashBinaryAt(t, f, checkpointStaging)
+	s := f.state()
+	// Reproduce a crash after the creation intent was written, while an
+	// independent writer won the exclusive creation of .new.
+	s.Pending.CreatedTarget = true
+	if err := f.gate.Store.SaveBinary("tool", s); err != nil {
+		t.Fatal(err)
+	}
+	path := f.path + ".new"
+	f.write(path, "independent file", 0o600)
+	if _, err := f.gate.RecoverBinary(t.Context(), "tool"); ExitCode(err) != 1 {
+		t.Fatalf("recover = %v, want exit 1", err)
+	}
+	if body, err := os.ReadFile(path); err != nil || string(body) != "independent file" {
+		t.Fatalf("foreign staging file after recovery = %q, %v", body, err)
+	}
+	f.assertInstalled("v1.0.0")
+}
+
+func TestBinaryRecoverRemovesUnpublishedBackupLink(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.old()
+	crashBinaryAt(t, f, checkpointStarting)
+	p := f.state().Pending
+	path := filepath.Join(filepath.Dir(p.Previous.Path), "."+filepath.Base(p.Previous.Path)+"."+p.OpID)
+	// Reproduce the interval after the backup was published but before the
+	// private name was removed by linking the kept inode back to that name.
+	if err := os.Link(p.Previous.Path, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.gate.RecoverBinary(t.Context(), "tool"); ExitCode(err) != 1 {
+		t.Fatalf("recover = %v, want exit 1", err)
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatalf("temporary backup link survived recovery: %v", err)
+	}
+	if f.read(p.Previous.Path) != f.assets["v1.0.0"] {
+		t.Fatal("published backup was changed by cleanup")
 	}
 }

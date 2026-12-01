@@ -12,11 +12,25 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"github.com/mgh3326/shiftgate/internal/state"
 )
 
 type binaryFiles struct {
 	path  string
 	label string
+}
+
+func resolveBinaryPath(path string) (string, error) {
+	dir, base := filepath.Split(path)
+	parent, err := filepath.EvalSymlinks(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return filepath.Clean(path), nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(parent, base), nil
 }
 
 func openBinaryFiles(ctx context.Context, path string) (binaryFiles, error) {
@@ -178,7 +192,7 @@ func (f binaryFiles) matchesCopy(ctx context.Context, src, dst, sum string) (boo
 	return true, file.Sync()
 }
 
-func (f binaryFiles) keep(ctx context.Context, path, sum string) error {
+func (f binaryFiles) keep(ctx context.Context, path, sum, work string) error {
 	if _, err := os.Lstat(path); err == nil {
 		if ok, err := f.matchesCopy(ctx, f.path, path, sum); err != nil {
 			return err
@@ -189,28 +203,18 @@ func (f binaryFiles) keep(ctx context.Context, path, sum string) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	dst, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
-	if err != nil {
+	if err := f.copyToWork(ctx, f.path, work, sum); err != nil {
 		return err
 	}
-	defer os.Remove(dst.Name())
-	defer dst.Close()
-	if err := f.copy(ctx, f.path, dst, sum); err != nil {
+	// Link publishes the complete copy without replacing an occupied path.
+	if err := os.Link(work, path); err != nil {
 		return err
 	}
-	if err := dst.Close(); err != nil {
-		return err
-	}
-	// Link publishes the complete copy without replacing a destination
-	// that another writer may have created after the preflight check.
-	if err := os.Link(dst.Name(), path); err != nil {
-		return err
-	}
-	return syncBinaryDir(path)
+	return removeSyncedFile(work)
 }
 
-func (f binaryFiles) stage(ctx context.Context, src, sum string) error {
-	dst, err := os.OpenFile(f.path+".new", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+func (f binaryFiles) copyToWork(ctx context.Context, src, work, sum string) error {
+	dst, err := os.OpenFile(work, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
@@ -221,9 +225,24 @@ func (f binaryFiles) stage(ctx context.Context, src, sum string) error {
 	return dst.Close()
 }
 
+func (f binaryFiles) stage(ctx context.Context, src, sum, work string) error {
+	if err := f.copyToWork(ctx, src, work, sum); err != nil {
+		return err
+	}
+	// Make the private name durable before .new can become visible. Its
+	// inode proves ownership even if the process dies during publication.
+	if err := syncBinaryDir(work); err != nil {
+		return err
+	}
+	if err := os.Link(work, f.path+".new"); err != nil {
+		return err
+	}
+	return syncBinaryDir(work)
+}
+
 // activate rechecks both the installed and staged files immediately before
 // rename. The bool says whether this call reached the rename.
-func (f binaryFiles) activate(ctx context.Context, sum string) (bool, error) {
+func (f binaryFiles) activate(ctx context.Context, sum, work string) (bool, error) {
 	ok, err := f.matches(ctx, f.path, sum)
 	if err != nil || ok {
 		return false, err
@@ -234,6 +253,13 @@ func (f binaryFiles) activate(ctx context.Context, sum string) (bool, error) {
 	}
 	if !ok {
 		return false, errors.New("staged file failed checksum or context verification")
+	}
+	owned, err := sameBinaryInode(f.path+".new", work)
+	if err != nil {
+		return false, err
+	}
+	if !owned {
+		return false, errors.New("staged file does not belong to this operation")
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -255,6 +281,58 @@ func (f binaryFiles) activate(ctx context.Context, sum string) (bool, error) {
 		return true, errors.New("installed file failed checksum verification")
 	}
 	return true, nil
+}
+
+func stageWorkPath(p *state.BinaryIntent, direction string) string {
+	return filepath.Join(filepath.Dir(p.InstallPath), "."+filepath.Base(p.InstallPath)+".new-"+p.OpID+"-"+direction)
+}
+
+func backupWorkPath(p *state.BinaryIntent) string {
+	path := p.Previous.Path
+	return filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+"."+p.OpID)
+}
+
+func sameBinaryInode(a, b string) (bool, error) {
+	x, err := os.Lstat(a)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	y, err := os.Lstat(b)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return x.Mode().IsRegular() && y.Mode().IsRegular() && os.SameFile(x, y), nil
+}
+
+func cleanupBinaryWork(p *state.BinaryIntent) error {
+	for _, direction := range []string{"forward", "restore"} {
+		work := stageWorkPath(p, direction)
+		if p.CreatedTarget {
+			staged := p.InstallPath + ".new"
+			owned, err := sameBinaryInode(staged, work)
+			if err != nil {
+				return err
+			}
+			if owned {
+				if err := removeSyncedFile(staged); err != nil {
+					return err
+				}
+			}
+		}
+		if err := removeSyncedFile(work); err != nil {
+			return err
+		}
+	}
+	if p.Previous != nil {
+		return removeSyncedFile(backupWorkPath(p))
+	}
+	return nil
 }
 
 func syncBinaryDir(path string) error {

@@ -117,3 +117,22 @@ func TestCLIBinaryRejectsOverlappingFiles(t *testing.T) {
 		})
 	}
 }
+
+func TestCLIBinaryRejectsParentTraversalInLayout(t *testing.T) {
+	dir := t.TempDir()
+	release := filepath.Join(dir, "releases", "bin")
+	if err := os.MkdirAll(release, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(dir, "alias")
+	if err := os.Symlink(release, alias); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the .. component in the raw input to exercise kernel path semantics.
+	path := alias + "/../tool"
+	cfg := strings.Replace(binaryEntry, "/unused/tool", fmt.Sprintf("%q", path), 1)
+	code, out := binaryCLI(t, cfg).run("status", "--json")
+	if code != 78 || !strings.Contains(out, "layout.file must not contain ..") {
+		t.Fatalf("ambiguous config = %d, %q, want exit 78", code, out)
+	}
+}

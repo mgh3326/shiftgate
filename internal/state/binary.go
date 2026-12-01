@@ -130,30 +130,6 @@ func (st Store) LoadBinary(name string) (*BinaryState, error) {
 	return &s, nil
 }
 
-// LockBinary makes a new state_dir durable before LockService creates any
-// operation directories inside it.
-func (st Store) LockBinary(name string) (*Lock, error) {
-	if err := mkdirDurable(st.Dir); err != nil {
-		return nil, err
-	}
-	return st.LockService(name)
-}
-
-func mkdirDurable(path string) error {
-	path = filepath.Clean(path)
-	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	parent := filepath.Dir(path)
-	if err := mkdirDurable(parent); err != nil {
-		return err
-	}
-	if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-		return err
-	}
-	return syncDir(parent)
-}
-
 func (st Store) SaveBinary(name string, s *BinaryState) error {
 	s.Kind = "binary"
 	if s.Kept == nil {
@@ -165,13 +141,23 @@ func (st Store) SaveBinary(name string, s *BinaryState) error {
 	if err != nil {
 		return err
 	}
-	if err := mkdirDurable(st.serviceDir(name)); err != nil {
+	dir := st.serviceDir(name)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	// LockService may have created the service directory without syncing
-	// state_dir. Anchor that directory entry before writing the journal.
-	if err := syncDir(st.Dir); err != nil {
-		return fmt.Errorf("sync binary state directory: %w", err)
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return err
+	}
+	// A directory visible to our process may have just been created by a
+	// concurrent operation. Sync all ancestors before publishing the intent.
+	for parent := filepath.Dir(resolved); ; parent = filepath.Dir(parent) {
+		if err := syncDir(parent); err != nil {
+			return fmt.Errorf("sync binary state ancestor %s: %w", parent, err)
+		}
+		if filepath.Dir(parent) == parent {
+			break
+		}
 	}
 	return WriteFileAtomic(st.Path(name), append(b, '\n'), 0o600)
 }

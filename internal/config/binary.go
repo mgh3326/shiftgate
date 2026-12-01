@@ -117,8 +117,11 @@ func (b *Binary) validate(bad func(string, ...any)) {
 			bad("%s: require_status context %q must match %s", where, name, followContextRE)
 		}
 	}
-	if !filepath.IsAbs(b.Layout.File) || filepath.Clean(b.Layout.File) == "/" {
+	if !filepath.IsAbs(b.Layout.File) || strings.HasSuffix(b.Layout.File, string(filepath.Separator)) {
 		bad("%s: layout.file must be an absolute file path", where)
+	}
+	if slices.Contains(strings.Split(b.Layout.File, string(filepath.Separator)), "..") {
+		bad("%s: layout.file must not contain ..", where)
 	}
 	if len(b.Version) == 0 || !filepath.IsAbs(strings.ReplaceAll(b.Version[0], "{candidate}", "/candidate")) {
 		bad("%s: version must start with an absolute path or {candidate}", where)
