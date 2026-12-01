@@ -26,7 +26,14 @@ case "$1 $2" in
     key=${3:?}
     printf 'get:%s\n' "$key" >> "$calls"
     if [[ ${FAKE_DELAY_KEY:-} == "$key" ]]; then
-      sleep 1
+      if flock -n "${FAKE_LOCK_FILE:?}" true 2>/dev/null; then
+        touch "$FAKE_BARRIER_DIR/$BASHPID"
+        for _ in {1..200}; do
+          [[ $(find "$FAKE_BARRIER_DIR" -type f | wc -l) -ge 2 ]] && break
+          sleep 0.01
+        done
+        [[ $(find "$FAKE_BARRIER_DIR" -type f | wc -l) -ge 2 ]]
+      fi
     fi
     if [[ -n ${FAKE_LOOKUP_ERROR:-} ]]; then
       printf '%s\n' "$FAKE_LOOKUP_ERROR" >&2
@@ -86,6 +93,9 @@ export FAKE_CALLS="$tmp/calls"
 export FAKE_PUTS="$tmp/puts"
 export FAKE_STORE="$tmp/store"
 export SHIFTGATE_RECORD_LOCK_DIR="$tmp/locks"
+export FAKE_LOCK_FILE="$tmp/locks/shiftgate-record-web.lock"
+export FAKE_BARRIER_DIR="$tmp/barrier"
+mkdir -p "$FAKE_BARRIER_DIR"
 unset FAKE_EXIST_ALL FAKE_EXISTING_KEY FAKE_EXISTING_FILE FAKE_LOOKUP_ERROR
 
 reset_logs() {
@@ -150,6 +160,7 @@ cat > "$tmp/payload-t1.json" <<'JSON'
 JSON
 printf '%s\n' 'occupied at T' > "$FAKE_STORE/deploy_web_20261201T105321Z"
 export FAKE_DELAY_KEY="$next"
+rm -f "$FAKE_BARRIER_DIR"/*
 run_file() {
   bash "$root/hk-record.sh" < "$1" > "$2.stdout" 2> "$2.stderr"
 }
