@@ -749,6 +749,56 @@ func TestRenderRefusesWildcardAndRequiresFlag(t *testing.T) {
 	}
 }
 
+func TestRenderWaitsUntilBackendAppears(t *testing.T) {
+	h := newHarness(t)
+	router := &renderWaitRouter{base: h.gate.Router, showAfter: 3}
+	h.gate.Router = router
+	if _, err := h.gate.Render(context.Background(), deploy.RenderOptions{}); err != nil {
+		t.Fatalf("render after backend appeared: %v", err)
+	}
+	if got := router.callCount(); got != 3 {
+		t.Fatalf("runtime polls = %d, want 3", got)
+	}
+}
+
+func TestRenderFailsWhenBackendNeverAppears(t *testing.T) {
+	h := newHarness(t)
+	wait := config.Duration(time.Second)
+	h.cfg.HAProxy.ReloadWait = &wait
+	router := &renderWaitRouter{base: h.gate.Router}
+	h.gate.Router = router
+	_, err := h.gate.Render(context.Background(), deploy.RenderOptions{})
+	if err == nil || deploy.ExitCode(err) != deploy.CodeFailed ||
+		!strings.Contains(err.Error(), "render: reloaded, but HAProxy does not serve backend bk_web yet after 1s: Can't find backend bk_web") {
+		t.Fatalf("want bounded backend-not-served error, got %v", err)
+	}
+	if _, statErr := os.Stat(h.cfg.HAProxy.Config); statErr != nil {
+		t.Fatalf("installed config was removed after the wait failed: %v", statErr)
+	}
+	if got := router.callCount(); got < 2 {
+		t.Fatalf("runtime polls = %d, want repeated polls", got)
+	}
+}
+
+func TestRenderSkipsRuntimeWaitWithoutReloadOrWithDryRun(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts deploy.RenderOptions
+	}{{name: "no-reload", opts: deploy.RenderOptions{NoReload: true}}, {name: "dry-run", opts: deploy.RenderOptions{DryRun: true}}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			router := &renderWaitRouter{base: h.gate.Router}
+			h.gate.Router = router
+			if _, err := h.gate.Render(context.Background(), tc.opts); err != nil {
+				t.Fatalf("render: %v", err)
+			}
+			if got := router.callCount(); got != 0 {
+				t.Fatalf("runtime calls = %d, want 0", got)
+			}
+		})
+	}
+}
+
 func TestRenderRefusedWhilePending(t *testing.T) {
 	h := newHarness(t)
 	h.mustDeploy(1)

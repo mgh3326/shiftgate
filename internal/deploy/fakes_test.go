@@ -45,6 +45,40 @@ type fakeDocker struct {
 	onInspect func(name string)
 }
 
+// renderWaitRouter hides the backend until the configured Servers poll. A
+// zero showAfter keeps it unavailable for the whole render wait.
+type renderWaitRouter struct {
+	base      haproxy.Router
+	showAfter int
+	calls     int
+	mu        sync.Mutex
+}
+
+func (r *renderWaitRouter) SetState(ctx context.Context, backend, server, state string) error {
+	return r.base.SetState(ctx, backend, server, state)
+}
+
+func (r *renderWaitRouter) Servers(ctx context.Context, backend string) (map[string]haproxy.ServerState, error) {
+	r.mu.Lock()
+	r.calls++
+	calls := r.calls
+	r.mu.Unlock()
+	if r.showAfter == 0 || calls < r.showAfter {
+		return nil, fmt.Errorf("Can't find backend %s", backend)
+	}
+	return r.base.Servers(ctx, backend)
+}
+
+func (r *renderWaitRouter) Sessions(ctx context.Context, backend, server string) (int, error) {
+	return r.base.Sessions(ctx, backend, server)
+}
+
+func (r *renderWaitRouter) callCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls
+}
+
 type fakeCtr struct {
 	labels   map[string]string
 	running  bool

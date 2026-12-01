@@ -323,5 +323,74 @@ func (g *Gate) Render(ctx context.Context, o RenderOptions) ([]byte, error) {
 	if err := haproxy.Reload(ctx, g.Cfg); err != nil {
 		return nil, fail(CodeFailed, "%v", err)
 	}
+	wait := g.Cfg.HAProxy.ReloadWait.D()
+	if backend, err := g.waitForReload(ctx, wait); err != nil {
+		return nil, fail(CodeFailed, "render: reloaded, but HAProxy does not serve backend %s yet after %s: %v", backend, wait, err)
+	}
 	return data, nil
+}
+
+// waitForReload keeps Render's host lock held until each blue-green backend
+// appears in the runtime API with both colour names. Static upstreams are
+// configured outside shiftgate's blue-green lifecycle and need no wait.
+func (g *Gate) waitForReload(ctx context.Context, wait time.Duration) (string, error) {
+	var backends []string
+	for _, svc := range g.Cfg.Services {
+		if !svc.Static() {
+			backends = append(backends, svc.Backend)
+		}
+	}
+	if len(backends) == 0 {
+		return "", nil
+	}
+
+	deadline := time.Now().Add(wait)
+	waitCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		var lastBackend string
+		var lastErr error
+		allReady := true
+		for _, backend := range backends {
+			if g.Router == nil {
+				lastBackend, lastErr, allReady = backend, fmt.Errorf("HAProxy runtime API is not configured"), false
+				continue
+			}
+			servers, err := g.Router.Servers(waitCtx, backend)
+			if err == nil {
+				var missing []string
+				for _, color := range []config.Color{config.Blue, config.Green} {
+					if _, ok := servers[string(color)]; !ok {
+						missing = append(missing, string(color))
+					}
+				}
+				if len(missing) != 0 {
+					err = fmt.Errorf("runtime API did not return server(s) %s", strings.Join(missing, ", "))
+				}
+			}
+			if err != nil {
+				lastBackend, lastErr, allReady = backend, err, false
+			}
+		}
+		if allReady {
+			return "", nil
+		}
+		if waitCtx.Err() != nil {
+			if lastErr == nil {
+				lastErr = waitCtx.Err()
+			}
+			return lastBackend, lastErr
+		}
+		select {
+		case <-ticker.C:
+		case <-waitCtx.Done():
+			if lastErr == nil {
+				lastErr = waitCtx.Err()
+			}
+			return lastBackend, lastErr
+		}
+	}
 }

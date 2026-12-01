@@ -61,7 +61,7 @@ root or as a dedicated `deploy` user in the `docker` and `haproxy` groups.
 | `shiftgate follow <svc> --tag <tag>` | Resolve `image:tag` to a digest through the registry HTTP API. If it differs from the active digest, run the normal deploy. A no-op when it is equal, or when the digest is **held** (see below). Exits 75 if another operation holds the service lock. |
 | `shiftgate check [<svc>] [--heal] [--ping-url-env NAME]` | For each blue-green service: the active colour's container runs, its health endpoint answers within `health.timeout`, and HAProxy has it ready and UP. Prints one line per service and exits 1 if any fails. `--heal` restarts the failing active container once and re-checks; it never flips colours. `--ping-url-env` pings the URL in that variable (healthchecks style). |
 | `shiftgate status [--json]` | Show committed state, HAProxy server states and container states per service. `--json` adds per-colour `state`, `digest`, `started_at`, `uptime_seconds` and `restart_count`, and `last_op` (the newest `swaps.log` record) for exporters; see [`docs/monitoring.md`](docs/monitoring.md). |
-| `shiftgate render [--no-reload] [--dry-run] [--allow-wildcard-bind]` | Generate the HAProxy config from `services.yaml` and the committed state, validate it with `haproxy -c`, install it (the previous file is kept as `.previous`) and reload. |
+| `shiftgate render [--no-reload] [--dry-run] [--allow-wildcard-bind]` | Generate the HAProxy config from `services.yaml` and the committed state, validate it with `haproxy -c`, install it (the previous file is kept as `.previous`) and reload. 성공한 reload 뒤 모든 blue-green backend가 runtime API에 나타날 때까지 `haproxy.reload_wait`만큼 기다립니다. |
 | `shiftgate prune [<svc>]` | Remove local images of each service's repository, keeping active, previous, pending, anything a colour container uses, and the newest `keep_digests`. |
 
 Global flag: `--config FILE` (default `/etc/shiftgate/services.yaml`).
@@ -128,6 +128,7 @@ haproxy:
   socket_in_config: ""             # socket path as HAProxy sees it (container); default = socket
   check: ["haproxy", "-c", "-f", "{config}"]   # validation command; {config} = candidate path
   reload: ["systemctl", "reload", "haproxy"]   # reload command (render only)
+  reload_wait: 10s                 # reload 후 backend 확인 대기 시간 (기본 10s, 1s-2m)
   allowed_binds: ["127.0.0.1", "192.0.2.10"]   # every address a frontend may bind
   allow_wildcard_bind: false
   log: stdout format raw local0
