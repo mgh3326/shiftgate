@@ -93,6 +93,7 @@ type State struct {
 	LastResult        string             `json:"last_result,omitempty"`
 	LastError         string             `json:"last_error,omitempty"`
 	LastPullReport    *docker.PullReport `json:"last_pull_report,omitempty"`
+	ManualHold        *ManualHold        `json:"manual_hold,omitempty"`
 	Hold              *Hold              `json:"hold,omitempty"`
 	Gate              *FollowGate        `json:"gate,omitempty"`
 	Pending           *Intent            `json:"pending,omitempty"`

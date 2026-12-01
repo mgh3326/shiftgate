@@ -63,6 +63,7 @@ type File struct {
 	Log           LogOptions `yaml:"log"`
 	HAProxy       HAProxy    `yaml:"haproxy"`
 	Services      []*Service `yaml:"services"`
+	Binaries      []*Binary  `yaml:"binaries"`
 }
 
 // Record configures the optional post-operation command.
@@ -248,6 +249,12 @@ func Parse(b []byte) (*File, error) {
 		if s == nil {
 			return nil, fmt.Errorf("services.yaml: services[%d] is empty", i)
 		}
+	}
+	for i, bin := range f.Binaries {
+		if bin == nil {
+			return nil, fmt.Errorf("services.yaml: binaries[%d] is empty", i)
+		}
+		bin.defaults()
 	}
 	f.defaults()
 	if err := f.validate(); err != nil {
@@ -450,7 +457,7 @@ func (f *File) validate() error {
 	if strings.ContainsAny(h.Log, "\n\r") || strings.ContainsAny(h.SocketInConfig, " \n\r\t") {
 		bad("haproxy.log and haproxy.socket_in_config must be a single token/line")
 	}
-	if len(h.AllowedBinds) == 0 {
+	if len(h.AllowedBinds) == 0 && (len(f.Services) != 0 || len(f.Binaries) == 0) {
 		bad("haproxy.allowed_binds must list every address a frontend may bind")
 	}
 	allowed := map[netip.Addr]bool{}
@@ -626,6 +633,13 @@ func (f *File) validate() error {
 		if s.DrainTimeout.D() < 0 || s.StopTimeout.D() < 0 || s.Check.Inter.D() < time.Millisecond {
 			bad("%s: timeouts must not be negative and check.inter must be at least 1ms", where)
 		}
+	}
+	for _, bin := range f.Binaries {
+		if names[bin.Name] {
+			bad("binary %s: duplicate name", bin.Name)
+		}
+		names[bin.Name] = true
+		bin.validate(bad)
 	}
 	for b, svc := range binds {
 		host, port, _ := net.SplitHostPort(b)
