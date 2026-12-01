@@ -376,7 +376,7 @@ hand-picked version.
 
 ### Following a release binary
 
-Use `binaries:` for a unitless executable installed at a single file path.
+Use `binaries:` for an executable installed at a single file path.
 `shiftgate follow shiftgate` checks the latest published GitHub release, its
 required commit statuses and the asset checksum before replacing the file.
 The version command must print the release tag on its own line. A
@@ -404,8 +404,55 @@ the supplied candidate with its `version` subcommand and prints the `vX.Y.Z` tag
 for the newest kept copy, and `recover shiftgate` after an interrupted
 install. `hold shiftgate --reason TEXT` pauses follow and `unhold shiftgate`
 resumes it. See [the release-binary design](docs/release-binary-follow.md)
-for state and recovery details. Binary lifecycle hooks, restart and the
-symlink layout come in later releases.
+for state and recovery details.
+
+For a systemd unit, set its name and `user` or `system` scope and supply an
+explicit `restart` command. The installed file must already have an
+identifiable version. The mergewake user unit, for example, uses:
+
+```yaml
+binaries:
+  - name: mergewake                       # [a-z][a-z0-9-]*; lock, state and record key
+    github: mgh3326/mergewake
+    asset: mergewake-linux-arm64          # literal, or a template with {tag}
+    require_status: [deploy-ok]
+    recheck: 5m
+    version: ["{candidate}", "version"]   # must print exactly the tag on its first line
+    layout: {file: /home/opc/.local/bin/mergewake}   # replaced in place; the wrapper beside it is never touched
+    keep: 3                               # kept as <path>.prev-<tag>-<sha8>
+    unit: {name: mergewake.service, scope: user}     # scope user|system; ActiveState and MainPID via systemctl show
+    restart: ["/usr/bin/systemctl", "--user", "restart", "mergewake"]
+    hooks:
+      ready: ["/home/opc/.local/bin/mergewake-health", "--ready", "{unit}"]  # M8: polls ActiveState and the current MainPID itself (active within 10 s, MainPID argv is the daemon within 15 s)
+      health: ["/home/opc/.local/bin/mergewake-health", "{pid}"]            # M9, every interval
+    health_window: {duration: 3m, interval: 5s}
+    timeout: 15m
+```
+
+Lifecycle commands take argv with an absolute executable path. They accept
+`{candidate}` (the candidate file), `{path}` (the installed path), `{tag}`,
+`{previous_tag}`, `{sha8}` and `{sha12}` (tag commit prefixes), `{op_id}`
+(the journaled operation ID), and `{phase}` (currently `forward`). Only
+`ready` accepts `{unit}`, and only `health` accepts `{pid}`.
+
+- `preflight` runs a list of commands before staging. A failure holds the release.
+- `gate` runs before staging and again under the host lock before switching.
+  Exit 3 waits for the next attempt. Any other nonzero code fails the attempt.
+- `ready` runs after restart once shiftgate has pinned a non-zero MainPID.
+  The same PID must still be present when the command returns.
+- `after_ready` runs after that PID check. Its exit code is logged.
+- `health` requires an explicit `health_window` with `duration` and
+  `interval`. Shiftgate checks the unit is active with the pinned PID and
+  runs the command at each interval.
+
+Shiftgate logs the lifecycle command name and exit code and discards its
+output. A hook that leaves a background process holding either inherited
+lock descriptor can cause exit 75 until that process exits.
+
+A failure after the switch retains the intent and returns exit 3. For a
+post-switch intent, `recover` reports that automatic rollback arrives with
+hk 7814 and leaves the files untouched. The `stop`, `start`,
+`hooks.before_start` and `layout.symlink` keys are reserved.
 
 ### Push-based CI over SSH (alternative)
 

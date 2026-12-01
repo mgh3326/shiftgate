@@ -311,6 +311,9 @@ var ErrLocked = errors.New("locked by another shiftgate operation")
 // Lock is a held flock(2) lock; Unlock releases it.
 type Lock struct{ f *os.File }
 
+// File returns the held descriptor for inheritance by a child.
+func (l *Lock) File() *os.File { return l.f }
+
 // Unlock releases the lock.
 func (l *Lock) Unlock() error {
 	if l == nil || l.f == nil {

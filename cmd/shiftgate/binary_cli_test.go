@@ -179,6 +179,19 @@ func TestCLIBinaryRequiresProvisionedStateDirectory(t *testing.T) {
 	}
 }
 
+func TestCLIBinaryUnitWithoutPreviousBuild(t *testing.T) {
+	c := binaryCLI(t, binaryEntry+"    unit: {name: tool.service, scope: user}\n    restart: [/usr/bin/true]\n")
+	if code, out := c.run("deploy", "tool", "--release", "v1.0.0"); code != 1 || !strings.Contains(out, "requires an installed previous build") {
+		t.Fatalf("deploy = %d %q, want exit 1 for a missing previous build", code, out)
+	}
+	if err := os.RemoveAll(filepath.Join(filepath.Dir(c.config), "state")); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := c.run("recover", "tool"); code != 3 || !strings.Contains(out, "state_dir must be provisioned") {
+		t.Fatalf("recover = %d %q, want exit 3 for a missing state_dir", code, out)
+	}
+}
+
 func TestCLIBinaryRequiresCanonicalInstallPath(t *testing.T) {
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {

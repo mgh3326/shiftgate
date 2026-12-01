@@ -419,8 +419,11 @@ func (r *binaryRun) syncInstallDir() error {
 // rename. The bool says whether this call reached the rename.
 func (r *binaryRun) activate(ctx context.Context, f binaryFiles, sum string, p *state.BinaryIntent) (bool, error) {
 	ok, err := f.matches(ctx, f.path, sum)
-	if err != nil || ok {
+	if err != nil {
 		return false, err
+	}
+	if ok {
+		return false, r.authorizeSwitch(ctx, p)
 	}
 	if !p.StagedComplete || p.Staged == nil || !r.ownedInstallFile(p.Staged.Path, &p.Staged.Inode) {
 		return false, errors.New("staged file is incomplete or does not belong to this operation")
@@ -431,6 +434,9 @@ func (r *binaryRun) activate(ctx context.Context, f binaryFiles, sum string, p *
 	}
 	if !ok {
 		return false, errors.New("staged file failed checksum or context verification")
+	}
+	if err := r.authorizeSwitch(ctx, p); err != nil {
+		return false, err
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err

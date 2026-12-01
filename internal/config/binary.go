@@ -3,6 +3,7 @@ package config
 import (
 	"crypto/sha256"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -66,6 +67,33 @@ func (f *File) Binary(name string) *Binary {
 		if bin.Name == name {
 			return bin
 		}
+	}
+	return nil
+}
+
+// BinaryStateDirError identifies an otherwise valid binary configuration
+// whose state directory is unavailable.
+type BinaryStateDirError struct {
+	binaries []*Binary
+	err      error
+}
+
+func (e *BinaryStateDirError) Error() string { return e.err.Error() }
+
+func (e *BinaryStateDirError) AppliesTo(name string) bool {
+	return slices.ContainsFunc(e.binaries, func(b *Binary) bool { return b.Name == name })
+}
+
+func (f *File) checkBinaryStateDir() error {
+	if len(f.Binaries) == 0 || !filepath.IsAbs(f.StateDir) {
+		return nil
+	}
+	info, err := os.Stat(f.StateDir)
+	if err != nil {
+		return &BinaryStateDirError{f.Binaries, fmt.Errorf("state_dir must be provisioned for binaries: %w", err)}
+	}
+	if !info.IsDir() {
+		return &BinaryStateDirError{f.Binaries, fmt.Errorf("state_dir must be a directory for binaries: %s", f.StateDir)}
 	}
 	return nil
 }
