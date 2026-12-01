@@ -60,6 +60,20 @@ func TestCLIBinaryConfigRefusals(t *testing.T) {
 	}
 }
 
+func TestCLIBinaryVersionLiteralBraces(t *testing.T) {
+	entry := strings.Replace(binaryEntry, `"{candidate}", "--version"`,
+		`'/bin/sh', '-c', 'exec "$1" "${VERSION_FLAG}"', 'version', '{candidate}'`, 1)
+	if code, out := binaryCLI(t, entry).run("status", "--json"); code != 0 {
+		t.Fatalf("literal brace argument refused: exit %d, %s", code, out)
+	}
+	for _, token := range []string{"{pid}", "{unit}"} {
+		reserved := strings.Replace(entry, "${VERSION_FLAG}", token, 1)
+		if code, out := binaryCLI(t, reserved).run("status", "--json"); code != 78 || !strings.Contains(out, "placeholder "+token) {
+			t.Fatalf("version with %s: exit %d, %s", token, code, out)
+		}
+	}
+}
+
 func TestCLIBinaryUnitConfigRefusals(t *testing.T) {
 	const unit = "    unit: {name: tool.service, scope: user}\n"
 	const restart = "    restart: [/usr/bin/true]\n"

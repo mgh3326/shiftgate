@@ -222,6 +222,11 @@ func (b *Binary) validate(bad func(string, ...any)) {
 	if !slices.ContainsFunc(b.Version, func(a string) bool { return strings.Contains(a, "{candidate}") }) {
 		bad("%s: version must contain {candidate}", where)
 	}
+	for _, token := range []string{"{pid}", "{unit}"} {
+		if slices.ContainsFunc(b.Version, func(arg string) bool { return strings.Contains(arg, token) }) {
+			bad("%s: placeholder %s is not valid for version", where, token)
+		}
+	}
 	b.validateLifecycle(where, bad)
 	if b.Recheck.D() < time.Minute || b.Recheck.D() > time.Hour {
 		bad("%s: recheck must be between 1m and 1h", where)
@@ -257,7 +262,7 @@ func (b *Binary) validateLifecycle(where string, bad func(string, ...any)) {
 	}
 	check := func(name string, argv []string, extra string) {
 		absolute := strings.NewReplacer("{candidate}", "/candidate", "{path}", "/installed")
-		if name != "version" && (len(argv) == 0 || !filepath.IsAbs(absolute.Replace(argv[0]))) {
+		if len(argv) == 0 || !filepath.IsAbs(absolute.Replace(argv[0])) {
 			bad("%s: %s must start with an absolute path", where, name)
 		}
 		for _, arg := range argv {
@@ -272,7 +277,6 @@ func (b *Binary) validateLifecycle(where string, bad func(string, ...any)) {
 			}
 		}
 	}
-	check("version", b.Version, "")
 	for i, argv := range b.Hooks.Preflight {
 		check(fmt.Sprintf("hooks.preflight[%d]", i), argv, "")
 	}
