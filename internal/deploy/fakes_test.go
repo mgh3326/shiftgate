@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -22,6 +23,8 @@ import (
 )
 
 // fakeDocker is an in-memory docker.Engine.
+var errSocketMissing = fmt.Errorf("dial: %w", syscall.ENOENT)
+
 type fakeDocker struct {
 	mu         sync.Mutex
 	containers map[string]*fakeCtr
@@ -48,28 +51,28 @@ type fakeDocker struct {
 // renderWaitRouter hides the backend until the configured Servers poll. A
 // zero showAfter keeps it unavailable for the whole render wait.
 type renderWaitRouter struct {
-	base             haproxy.Router
-	showAfter        int
-	reportReady      bool
-	changeAtPoll     int
-	failInitialInfo  bool
-	postReloadUptime int64
-	calls            int
-	infoReads        int
-	mu               sync.Mutex
+	base            haproxy.Router
+	showAfter       int
+	reportReady     bool
+	changeAtPoll    int
+	preReadFailures int
+	preReadError    error
+	calls           int
+	infoReads       int
+	mu              sync.Mutex
 }
 
 func (r *renderWaitRouter) Info(ctx context.Context) (haproxy.RuntimeInfo, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.infoReads++
-	if r.failInitialInfo && r.infoReads <= 3 {
+	if r.infoReads <= r.preReadFailures {
+		if r.preReadError != nil {
+			return haproxy.RuntimeInfo{}, r.preReadError
+		}
 		return haproxy.RuntimeInfo{}, fmt.Errorf("show info unavailable")
 	}
-	if r.failInitialInfo {
-		return haproxy.RuntimeInfo{PID: 4243, UptimeSec: r.postReloadUptime}, nil
-	}
-	if r.infoReads > 1 && r.changeAtPoll > 0 && r.infoReads-1 >= r.changeAtPoll {
+	if r.infoReads > 1 && r.changeAtPoll > 0 && r.infoReads >= r.changeAtPoll+1 {
 		return haproxy.RuntimeInfo{PID: 4243}, nil
 	}
 	return haproxy.RuntimeInfo{PID: 4242}, nil
@@ -119,10 +122,10 @@ func (r *expiringWaitRouter) Info(context.Context) (haproxy.RuntimeInfo, error) 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.infoReads++
-	if r.infoReads <= 3 {
-		return haproxy.RuntimeInfo{}, fmt.Errorf("show info unavailable")
+	if r.infoReads == 1 {
+		return haproxy.RuntimeInfo{PID: 4242}, nil
 	}
-	return haproxy.RuntimeInfo{PID: 4243, UptimeSec: 0}, nil
+	return haproxy.RuntimeInfo{PID: 4243}, nil
 }
 
 func (r *expiringWaitRouter) Servers(ctx context.Context, backend string) (map[string]haproxy.ServerState, error) {
@@ -153,6 +156,40 @@ func (r *expiringWaitRouter) Sessions(context.Context, string, string) (int, err
 }
 
 func (r *expiringWaitRouter) callCount(backend string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls[backend]
+}
+
+type orderedFailureRouter struct {
+	mu        sync.Mutex
+	infoReads int
+	calls     map[string]int
+}
+
+func (r *orderedFailureRouter) Info(context.Context) (haproxy.RuntimeInfo, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.infoReads++
+	if r.infoReads == 1 {
+		return haproxy.RuntimeInfo{PID: 4242}, nil
+	}
+	return haproxy.RuntimeInfo{PID: 4243}, nil
+}
+
+func (r *orderedFailureRouter) Servers(_ context.Context, backend string) (map[string]haproxy.ServerState, error) {
+	r.mu.Lock()
+	r.calls[backend]++
+	r.mu.Unlock()
+	return nil, fmt.Errorf("Can't find backend %s", backend)
+}
+
+func (r *orderedFailureRouter) SetState(context.Context, string, string, string) error { return nil }
+func (r *orderedFailureRouter) Sessions(context.Context, string, string) (int, error) {
+	return 0, nil
+}
+
+func (r *orderedFailureRouter) callCount(backend string) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.calls[backend]

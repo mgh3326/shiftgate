@@ -243,12 +243,11 @@ func TestRuntimeInfoReadsFakeShowInfo(t *testing.T) {
 	r := haproxy.Runtime{Socket: fake.Path}
 	info, err := r.Info(context.Background())
 	if err != nil || info != (haproxy.RuntimeInfo{PID: 4242}) {
-		t.Fatalf("Runtime.Info() = %+v, %v; want pid 4242 and uptime 0", info, err)
+		t.Fatalf("Runtime.Info() = %+v, %v; want pid 4242", info, err)
 	}
 	fake.SetPID(9001)
-	fake.SetUptimeSec(3600)
 	info, err = r.Info(context.Background())
-	want := haproxy.RuntimeInfo{PID: 9001, UptimeSec: 3600}
+	want := haproxy.RuntimeInfo{PID: 9001}
 	if err != nil || info != want {
 		t.Fatalf("Runtime.Info() after fake update = %+v, %v; want %+v", info, err, want)
 	}

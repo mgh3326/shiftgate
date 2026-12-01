@@ -9,10 +9,9 @@ func TestParseRuntimeInfo(t *testing.T) {
 		want RuntimeInfo
 		bad  bool
 	}{
-		{name: "process identity", info: "Name: HAProxy\nPid: 1234\nUptime_sec: 42\nVersion: fake\n", want: RuntimeInfo{PID: 1234, UptimeSec: 42}},
-		{name: "missing fields", info: "Name: HAProxy\nVersion: fake\n", bad: true},
-		{name: "invalid pid", info: "Pid: nope\nUptime_sec: 42\n", bad: true},
-		{name: "invalid uptime", info: "Pid: 1234\nUptime_sec: old\n", bad: true},
+		{name: "pid field", info: "Name: HAProxy\nPid: 1234\nVersion: fake\n", want: RuntimeInfo{PID: 1234}},
+		{name: "missing pid", info: "Name: HAProxy\nVersion: fake\n", bad: true},
+		{name: "invalid pid", info: "Pid: nope\n", bad: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := parseRuntimeInfo(tc.info)

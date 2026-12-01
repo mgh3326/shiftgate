@@ -35,14 +35,13 @@ type Server struct {
 type Fake struct {
 	Path string
 
-	mu        sync.Mutex
-	pid       int
-	uptimeSec int64
-	backends  map[string]map[string]*Server
-	commands  []string
-	hook      func(cmd string) *Action
-	ln        net.Listener
-	wg        sync.WaitGroup
+	mu       sync.Mutex
+	pid      int
+	backends map[string]map[string]*Server
+	commands []string
+	hook     func(cmd string) *Action
+	ln       net.Listener
+	wg       sync.WaitGroup
 }
 
 // New starts a fake with the given backends; each server starts disabled
@@ -82,13 +81,6 @@ func (f *Fake) SetPID(pid int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.pid = pid
-}
-
-// SetUptimeSec changes Uptime_sec returned by `show info`.
-func (f *Fake) SetUptimeSec(seconds int64) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.uptimeSec = seconds
 }
 
 // Hook installs a function that may override the answer to a command.
@@ -167,7 +159,7 @@ func (f *Fake) apply(cmd string) string {
 	fields := strings.Fields(cmd)
 	switch {
 	case cmd == "show info":
-		return fmt.Sprintf("Name: HAProxy\nPid: %d\nUptime_sec: %d\nVersion: fake\n", f.pid, f.uptimeSec)
+		return fmt.Sprintf("Name: HAProxy\nPid: %d\nVersion: fake\n", f.pid)
 	case len(fields) == 5 && fields[0] == "set" && fields[1] == "server" && fields[3] == "state":
 		be, sv, ok := strings.Cut(fields[2], "/")
 		s := f.backends[be][sv]

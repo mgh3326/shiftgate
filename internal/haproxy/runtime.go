@@ -74,8 +74,7 @@ type Runtime struct {
 
 // RuntimeInfo is the process identity reported by HAProxy's `show info`.
 type RuntimeInfo struct {
-	PID       int
-	UptimeSec int64
+	PID int
 }
 
 // Command sends one runtime-API command and returns the full answer.
@@ -121,7 +120,6 @@ func (r Runtime) Info(ctx context.Context) (RuntimeInfo, error) {
 func parseRuntimeInfo(out string) (RuntimeInfo, error) {
 	sc := bufio.NewScanner(strings.NewReader(out))
 	var info RuntimeInfo
-	var gotPID, gotUptime bool
 	for sc.Scan() {
 		key, value, ok := strings.Cut(strings.TrimSpace(sc.Text()), ":")
 		if !ok {
@@ -134,20 +132,14 @@ func parseRuntimeInfo(out string) (RuntimeInfo, error) {
 			if err != nil || pid <= 0 {
 				return RuntimeInfo{}, fmt.Errorf("invalid HAProxy Pid %q", value)
 			}
-			info.PID, gotPID = pid, true
-		case "Uptime_sec":
-			uptime, err := strconv.ParseInt(value, 10, 64)
-			if err != nil || uptime < 0 {
-				return RuntimeInfo{}, fmt.Errorf("invalid HAProxy Uptime_sec %q", value)
-			}
-			info.UptimeSec, gotUptime = uptime, true
+			info.PID = pid
 		}
 	}
 	if err := sc.Err(); err != nil {
 		return RuntimeInfo{}, fmt.Errorf("read HAProxy show info: %w", err)
 	}
-	if !gotPID || !gotUptime {
-		return RuntimeInfo{}, fmt.Errorf("HAProxy show info is missing Pid or Uptime_sec")
+	if info.PID == 0 {
+		return RuntimeInfo{}, fmt.Errorf("HAProxy show info has no Pid field")
 	}
 	return info, nil
 }
