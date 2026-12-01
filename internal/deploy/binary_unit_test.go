@@ -153,6 +153,10 @@ func (f *releaseFixture) assertFailedUnitRecord(step, name string) {
 	if len(lines) != 1 {
 		f.t.Fatalf("want one failure record, got %q", lines)
 	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(lines[0]), &keys); err != nil || len(keys) != 15 {
+		f.t.Fatalf("wrong record schema: %s, %v", lines[0], err)
+	}
 	var rec deployRecord
 	if err := json.Unmarshal([]byte(lines[0]), &rec); err != nil || rec.Result != "failure" ||
 		rec.FailedStep == nil || *rec.FailedStep != step || rec.FailedStepName == nil || *rec.FailedStepName != name {
@@ -160,81 +164,192 @@ func (f *releaseFixture) assertFailedUnitRecord(step, name string) {
 	}
 }
 
+// tracedUnit runs the real hook runner against local commands. Each command
+// records the installed version, phase, operation ID and health PID.
+func (f *releaseFixture) tracedUnit(actions string) (*config.Binary, string) {
+	b := f.unit()
+	trace := f.ready + "-hooks"
+	hook := f.ready + "-hook"
+	f.write(hook, fmt.Sprintf(`#!/bin/sh
+: <&4 && : <&5 || exit 78
+version=$("$4") || exit 79
+printf '%%s %%s %%s %%s %%s\n' "$1" "$2" "$3" "$version" "$5" >> %q
+case "$1:$2" in
+%s
+esac
+`, trace, actions), 0o700)
+	command := func(name, pid string) []string {
+		return []string{hook, name, "{phase}", "{op_id}", "{path}", pid}
+	}
+	b.Restart = command("restart", "-")
+	b.Hooks.Ready = command("ready", "-")
+	b.Hooks.Health = command("health", "{pid}")
+	b.HealthWindow = &config.BinaryHealthWindow{Duration: config.Duration(40 * time.Millisecond), Interval: config.Duration(20 * time.Millisecond)}
+	return b, trace
+}
+
+func (f *releaseFixture) assertUnitRestored(original, reason string) {
+	f.t.Helper()
+	s := f.state()
+	if s.Pending != nil || s.Hold == nil || s.Hold.Tag != f.latest || s.Hold.Reason != reason {
+		f.t.Fatalf("expected cleared intent and %s hold on %s: pending=%+v hold=%+v", reason, f.latest, s.Pending, s.Hold)
+	}
+	f.assertInstalled("v1.0.0")
+	if f.read(f.path) != original {
+		f.t.Fatal("original bytes were not restored")
+	}
+}
+
 func TestBinaryUnitAfterSwitch(t *testing.T) {
-	for _, step := range []string{"restart", "ready", "health"} {
-		t.Run(step, func(t *testing.T) {
+	for _, tc := range []struct{ name, action, step, failed, hold string }{
+		{"restart", "restart:forward) exit 6;;", "8", "restart", "start_failed"},
+		{"ready", "ready:forward) exit 6;;", "9", "ready", "health_failed"},
+		{"pid change after ready", `ready:forward) echo 43 > "$(dirname "$4")/pid";;`, "9", "ready", "health_failed"},
+		{"pid change during window", "health:forward) echo 43 > \"$(dirname \"$4\")/pid\";;", "9", "health", "health_failed"},
+		{"missing MainPID", "restart:forward) echo 0 > \"$(dirname \"$4\")/pid\";;", "9", "main_pid", "health_failed"},
+		{"forward timeout", "health:forward) exec sleep 10;;", "9", "health", "health_failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			f := newReleaseFixture(t)
 			f.old()
-			b := f.unit()
-			phase, stage := state.BinaryVerifying, "9"
-			switch step {
-			case "restart":
-				b.Restart = []string{"/usr/bin/false"}
-				phase, stage = state.BinaryStarting, "8"
-			case "ready":
-				b.Hooks.Ready = []string{"/usr/bin/false"}
-			case "health":
-				b.Hooks.Health = []string{"/bin/sh", "-c", `echo 43 > "$1"`, "health", filepath.Join(filepath.Dir(f.path), "pid")}
-				b.HealthWindow = &config.BinaryHealthWindow{Duration: config.Duration(60 * time.Millisecond), Interval: config.Duration(20 * time.Millisecond)}
+			original := f.read(f.path)
+			b, trace := f.tracedUnit(tc.action + "\nrestart:rollback) echo 44 > \"$(dirname \"$4\")/pid\";;")
+			if tc.name == "missing MainPID" || tc.name == "forward timeout" {
+				timeout := config.Duration(5 * time.Second)
+				b.Timeout = &timeout
+			}
+			f.follow(1, "", "")
+			f.assertUnitRestored(original, tc.hold)
+			f.assertFailedUnitRecord(tc.step, tc.failed)
+			assertRollbackTrace(t, f.read(trace), f.state().LastOp.OpID, "v1.0.0", "44")
+		})
+	}
+}
+
+func assertRollbackTrace(t *testing.T, trace, opID, version, pid string) {
+	t.Helper()
+	var rollback []string
+	for _, line := range strings.Split(strings.TrimSpace(trace), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 5 || fields[2] != opID {
+			t.Fatalf("unexpected hook invocation: %s", line)
+		}
+		if fields[1] == "rollback" {
+			if fields[3] != version {
+				t.Fatalf("rollback hook saw the wrong build: %s", line)
+			}
+			rollback = append(rollback, fields[0]+" "+fields[4])
+		}
+	}
+	if len(rollback) < 4 || rollback[0] != "restart -" || rollback[1] != "ready -" {
+		t.Fatalf("expected restart, ready and a window on rollback: %q", rollback)
+	}
+	for _, sample := range rollback[2:] {
+		if sample != "health "+pid {
+			t.Fatalf("unexpected rollback health sample: %q", sample)
+		}
+	}
+}
+
+func TestBinaryUnitRollbackHealthFailure(t *testing.T) {
+	for _, tc := range []struct{ step, action string }{
+		{unitReady, "ready:*) exit 6;;"},
+		{unitCheckPID, `ready:forward) exit 6;; ready:rollback) echo 43 > "$(dirname "$4")/pid";;`},
+		{unitWindow, "ready:forward|health:rollback) exit 6;;"},
+	} {
+		t.Run(tc.step, func(t *testing.T) {
+			f := newReleaseFixture(t)
+			f.old()
+			f.tracedUnit(tc.action)
+			f.follow(3, "", "")
+			f.assertStoppedUnitRollback(tc.step, "rollback_health")
+		})
+	}
+}
+
+func TestBinaryUnitRollbackRetryAfterHealthFailure(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.old()
+	original := f.read(f.path)
+	flag := filepath.Join(filepath.Dir(f.path), "reject-rollback")
+	f.write(flag, "", 0o600)
+	_, trace := f.tracedUnit(fmt.Sprintf("ready:forward) exit 6;; ready:rollback) [ ! -e %q ] || exit 6;;", flag))
+	f.follow(3, "", "")
+	f.assertStoppedUnitRollback(unitReady, "rollback_health")
+	f.recoverUnit(3)
+	f.assertStoppedUnitRollback(unitReady, "rollback_health")
+	if err := os.Remove(flag); err != nil {
+		t.Fatal(err)
+	}
+	f.recoverUnit(1)
+	f.assertUnitRestored(original, "health_failed")
+	lines := f.recordLines()
+	var rec deployRecord
+	if len(lines) != 2 || json.Unmarshal([]byte(lines[1]), &rec) != nil ||
+		rec.FailedStep == nil || *rec.FailedStep != "9" || rec.FailedStepName == nil || *rec.FailedStepName != "ready" {
+		t.Fatalf("recovered rollback lost the original forward failure: %q", lines)
+	}
+	if got := strings.Count(f.read(trace), "restart rollback "); got != 1 {
+		t.Fatalf("recovery restarted the unit %d times", got)
+	}
+}
+
+func (f *releaseFixture) assertStoppedUnitRollback(step, failed string) {
+	f.t.Helper()
+	s := f.state()
+	if s.Pending == nil || s.Pending.Phase != state.BinaryRollingBack || s.Pending.RollbackStep != step ||
+		s.Hold == nil || s.Hold.Tag != f.latest || s.Hold.Reason != "health_failed" {
+		f.t.Fatalf("wrong stopped rollback: pending=%+v hold=%+v", s.Pending, s.Hold)
+	}
+	f.assertFailedUnitRecord(failed, step)
+}
+
+func TestBinaryUnitRollbackRestoreOrRestartFailure(t *testing.T) {
+	for _, tc := range []struct{ name, action, step, failed string }{
+		{"restore", "ready:forward) exit 6;;", unitRestore, "rollback_restore"},
+		{"restart", "ready:forward|restart:rollback) exit 6;;", unitRestart, "rollback_restart"},
+		{"restart timeout", "ready:forward) exit 6;; restart:rollback) exec sleep 10;;", unitRestart, "rollback_restart"},
+		{"restore timeout", "ready:forward) exit 6;;", unitRestore, "rollback_restore"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newReleaseFixture(t)
+			f.old()
+			b, _ := f.tracedUnit(tc.action)
+			timeout := config.Duration(5 * time.Second)
+			if strings.HasSuffix(tc.name, "timeout") {
+				b.Timeout = &timeout
+			}
+			if tc.name == "restore" {
+				f.gate.binaryOpenDir = func(path string) (installDirectory, error) {
+					dir, err := openInstallDirectory(path)
+					if err != nil {
+						return nil, err
+					}
+					return checkedInstallDirectory{installDirectory: dir, sync: func() error {
+						if p := f.state().Pending; p != nil && p.Phase == state.BinaryRollingBack {
+							return os.ErrPermission
+						}
+						return dir.Sync()
+					}}, nil
+				}
+			}
+			if tc.name == "restore timeout" {
+				f.gate.binaryCheckpoint = func(point binaryCheckpoint) {
+					if point == "rollback_restore" {
+						time.Sleep(timeout.D())
+					}
+				}
 			}
 			f.follow(3, "", "")
-			p := f.state().Pending
-			if p == nil || p.Phase != phase || p.FailedStep != step || !p.RecordHandled || f.read(f.path) != f.assets[f.latest] {
-				t.Fatalf("unexpected post-switch state: %+v", p)
-			}
-			f.assertFailedUnitRecord(stage, step)
-			f.assertUnitRecoveryReadOnly()
+			f.assertStoppedUnitRollback(tc.step, tc.failed)
 		})
 	}
 }
 
-func (f *releaseFixture) assertUnitRecoveryReadOnly() {
+func (f *releaseFixture) recoverUnit(code int) {
 	f.t.Helper()
-	statePath := f.gate.Store.Path("tool")
-	before := f.read(statePath)
-	installed := f.read(f.path)
-	if _, err := f.gate.RecoverBinary(f.t.Context(), "tool"); ExitCode(err) != 3 ||
-		!strings.Contains(err.Error(), "automatic rollback arrives with hk 7814; restore by hand or wait") {
-		f.t.Fatalf("recover = %v", err)
-	}
-	if f.read(statePath) != before || f.read(f.path) != installed {
-		f.t.Fatal("recover changed installation or journal")
-	}
-}
-
-func TestBinaryUnitRestartJournal(t *testing.T) {
-	for _, point := range []binaryCheckpoint{checkpointRestartReturned, checkpointRestartSaved} {
-		t.Run(string(point), func(t *testing.T) {
-			f := newReleaseFixture(t)
-			f.old()
-			trace := f.ready + "-restarts"
-			f.unit().Restart = []string{"/bin/sh", "-c", `echo "$2 $3" >> "$1"`, "restart", trace, "{op_id}", "{phase}"}
-			f.interruptUnitAt(point)
-			f.assertUnitRecoveryReadOnly()
-			r, lock, err := f.gate.beginBinary("tool")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer lock.Unlock()
-			r.host, err = r.Store.LockHost(true, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer r.host.Unlock()
-			p := r.cur.Pending
-			want := p.OpID + " forward\n"
-			if point == checkpointRestartReturned {
-				want += want
-			}
-			// Exercise the replayable restart step directly. Public recover
-			// leaves this intent for hk 7814.
-			if err := r.restartUnit(t.Context(), p, "forward"); err != nil {
-				t.Fatal(err)
-			}
-			if !f.state().Pending.RestartDone || f.read(trace) != want {
-				t.Fatalf("restart journal or trace wrong: %+v, %q", f.state().Pending, f.read(trace))
-			}
-		})
+	if _, err := f.gate.RecoverBinary(f.t.Context(), "tool"); ExitCode(err) != code {
+		f.t.Fatalf("recover = %v, want exit %d", err, code)
 	}
 }
 
@@ -257,21 +372,169 @@ func (f *releaseFixture) interruptUnitAt(point binaryCheckpoint) {
 }
 
 func TestBinaryUnitRecoverAtSwitch(t *testing.T) {
-	for _, point := range []binaryCheckpoint{checkpointStarting, checkpointSwitched} {
-		t.Run(string(point), func(t *testing.T) {
+	for _, tc := range []struct {
+		point                  binaryCheckpoint
+		recordStep, recordName string
+	}{
+		{checkpointStarting, "8", "switch"},
+		{checkpointSwitched, "8", "switch"},
+		{checkpointRestartReturned, "8", "restart"},
+		{checkpointRestartSaved, "8", "restart"},
+		{checkpointVerifying, "9", "verifying"},
+	} {
+		t.Run(string(tc.point), func(t *testing.T) {
 			f := newReleaseFixture(t)
 			f.old()
-			f.unit()
-			f.interruptUnitAt(point)
-			if point == checkpointSwitched {
-				f.assertUnitRecoveryReadOnly()
-				return
+			_, trace := f.tracedUnit("")
+			original := f.read(f.path)
+			f.interruptUnitAt(tc.point)
+			p := f.state().Pending
+			if p == nil || p.RestartDone != (tc.point == checkpointRestartSaved || tc.point == checkpointVerifying) {
+				t.Fatalf("wrong restart journal: %+v", p)
 			}
-			if _, err := f.gate.RecoverBinary(t.Context(), "tool"); ExitCode(err) != 1 {
-				t.Fatalf("recover before switch = %v", err)
-			}
+			f.follow(3, "", "")
+			f.recoverUnit(1)
 			f.assertInstalled("v1.0.0")
-			f.assertFailedUnitRecord("8", "switch")
+			f.assertFailedUnitRecord(tc.recordStep, tc.recordName)
+			if tc.point != checkpointStarting {
+				hold := "start_failed"
+				if tc.point == checkpointVerifying {
+					hold = "health_failed"
+				}
+				f.assertUnitRestored(original, hold)
+				assertRollbackTrace(t, f.read(trace), p.OpID, "v1.0.0", "42")
+			}
+		})
+	}
+}
+
+func TestBinaryUnitRollbackReplay(t *testing.T) {
+	for _, tc := range []struct {
+		point                 binaryCheckpoint
+		step                  string
+		restored, restartDone bool
+		restarts, readyCalls  int
+	}{
+		{"rollback_restore", unitRestore, false, false, 1, 1},
+		{checkpointRestoreRenamed, unitRestore, true, false, 1, 1},
+		{"rollback_restart", unitRestart, true, false, 1, 1},
+		{checkpointRestartReturned, unitRestart, true, false, 2, 1},
+		{checkpointRestartSaved, unitRestart, true, true, 1, 1},
+		{"rollback_main_pid", unitPinPID, true, true, 1, 1},
+		{"rollback_ready", unitReady, true, true, 1, 1},
+		{"rollback_check_pid", unitCheckPID, true, true, 1, 1},
+		{"rollback_health", unitWindow, true, true, 1, 1},
+	} {
+		t.Run(string(tc.point), func(t *testing.T) {
+			f := newReleaseFixture(t)
+			f.old()
+			original := f.read(f.path)
+			// Fail the forward restart for cases using the shared restart
+			// checkpoints so their first occurrence is during rollback.
+			_, trace := f.tracedUnit("restart:forward) exit 6;;")
+			f.interruptUnitAt(tc.point)
+			p := f.state().Pending
+			if p == nil || p.Phase != state.BinaryRollingBack || p.RollbackStep != tc.step || p.RestartDone != tc.restartDone {
+				t.Fatalf("wrong rollback journal: %+v", p)
+			}
+			info, err := os.Stat(f.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.recoverUnit(1)
+			f.assertUnitRestored(original, "start_failed")
+			f.assertFailedUnitRecord("8", "restart")
+			after, err := os.Stat(f.path)
+			if err != nil || os.SameFile(info, after) != tc.restored {
+				t.Fatalf("restore replay changed the wrong inode: %v", err)
+			}
+			log := f.read(trace)
+			if strings.Count(log, "restart rollback "+p.OpID) != tc.restarts ||
+				strings.Count(log, "ready rollback "+p.OpID) != tc.readyCalls ||
+				strings.Count(log, "health rollback "+p.OpID) < 2 {
+				t.Fatalf("wrong hook replay: %s", log)
+			}
+			statePath := f.gate.Store.Path("tool")
+			before := f.read(statePath)
+			f.recoverUnit(0)
+			if f.read(statePath) != before || f.read(trace) != log || len(f.recordLines()) != 1 {
+				t.Fatal("second recover changed state, hooks or records")
+			}
+		})
+	}
+}
+
+func TestBinaryUnitRollbackFinalizingReplay(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.old()
+	original := f.read(f.path)
+	_, trace := f.tracedUnit("ready:forward) exit 6;;")
+	f.interruptUnitAt(binaryCheckpoint(state.BinaryRollbackFinalizing))
+	s := f.state()
+	if s.Pending == nil || s.Pending.Phase != state.BinaryRollbackFinalizing || len(s.Pending.Record) == 0 ||
+		s.InstalledTag != "v1.0.0" || s.Hold == nil || s.Hold.Tag != f.latest {
+		t.Fatalf("finalizing state did not commit atomically: %+v", s)
+	}
+	if _, err := os.Stat(f.records); !os.IsNotExist(err) {
+		t.Fatalf("record ran before finalizing: %v", err)
+	}
+	saved, log := string(s.Pending.Record), f.read(trace)
+	if err := os.Remove(f.ready); err != nil {
+		t.Fatal(err)
+	}
+	f.recoverUnit(1)
+	f.assertUnitRestored(original, "health_failed")
+	queue, err := filepath.Glob(filepath.Join(f.gate.recordDir("tool"), "*.json"))
+	if err != nil || len(queue) != 1 || f.read(queue[0]) != saved {
+		t.Fatalf("saved payload was not kept for retry: %v, %v", queue, err)
+	}
+	f.write(f.ready, "", 0o600)
+	f.recoverUnit(0)
+	f.assertFailedUnitRecord("9", "ready")
+	if f.recordLines()[0] != saved || f.read(trace) != log {
+		t.Fatal("finalization replay changed the payload or reran unit hooks")
+	}
+}
+
+func TestBinaryUnitExplicitRollback(t *testing.T) {
+	for _, shouldFail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("forward failure=%t", shouldFail), func(t *testing.T) {
+			f := newReleaseFixture(t)
+			f.old()
+			b := f.unit()
+			keep := 2
+			b.Keep = &keep
+			f.follow(0, FollowDeployed, "")
+			f.latest = "v1.2.0"
+			f.release(f.latest, binaryScript(f.latest))
+			f.follow(0, FollowDeployed, "")
+			action := ""
+			if shouldFail {
+				action = "ready:forward) exit 6;;"
+			}
+			_, trace := f.tracedUnit(action)
+			code, installed, holdTag, reason := 0, "v1.1.0", "v1.2.0", "rolled_back"
+			if shouldFail {
+				code, installed, holdTag, reason = 1, "v1.2.0", "v1.1.0", "health_failed"
+			}
+			if _, err := f.gate.RollbackBinary(t.Context(), "tool"); ExitCode(err) != code {
+				t.Fatalf("rollback = %v, want exit %d", err, code)
+			}
+			f.assertInstalled(installed)
+			s := f.state()
+			if s.Pending != nil || s.Hold == nil || s.Hold.Tag != holdTag || s.Hold.Reason != reason {
+				t.Fatalf("wrong rollback result: pending=%+v hold=%+v", s.Pending, s.Hold)
+			}
+			log, id := f.read(trace), s.LastOp.OpID
+			forward := "restart forward " + id + " v1.1.0 -\nready forward " + id + " v1.1.0 -\n"
+			if !strings.HasPrefix(log, forward) {
+				t.Fatalf("explicit rollback did not choose newest kept build: %s", log)
+			}
+			if shouldFail {
+				assertRollbackTrace(t, log, id, installed, "42")
+			} else if strings.Count(log, "health forward "+id+" v1.1.0 42") < 2 {
+				t.Fatalf("missing health window: %s", log)
+			}
 		})
 	}
 }
@@ -380,5 +643,6 @@ binaries:
 		t.Fatal(err)
 	}
 	_ = lock.Unlock()
-	f.assertUnitRecoveryReadOnly()
+	f.recoverUnit(1)
+	f.assertInstalled("v1.0.0")
 }

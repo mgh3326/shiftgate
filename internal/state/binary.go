@@ -77,6 +77,7 @@ type BinaryIntent struct {
 	FailedStep     string          `json:"failed_step,omitempty"`
 	GateExitCode   int             `json:"gate_exit_code,omitempty"`
 	RollbackStep   string          `json:"rollback_step"`
+	RollbackPID    int             `json:"rollback_pid,omitempty"`
 	Record         json.RawMessage `json:"record"`
 	RecordHandled  bool            `json:"record_handled,omitempty"`
 	Candidate      BinaryRelease   `json:"candidate"`

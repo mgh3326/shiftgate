@@ -31,6 +31,7 @@ const (
 	checkpointSwitched        binaryCheckpoint = "switched"
 	checkpointRestartReturned binaryCheckpoint = "restart_returned"
 	checkpointRestartSaved    binaryCheckpoint = "restart_saved"
+	checkpointVerifying       binaryCheckpoint = "verifying"
 	checkpointFinalizing      binaryCheckpoint = "finalizing"
 	checkpointStageCreated    binaryCheckpoint = "stage_created"
 	checkpointRestoreRenamed  binaryCheckpoint = "restore_renamed"
@@ -331,13 +332,13 @@ func (r *binaryRun) install(ctx context.Context, p *state.BinaryIntent) (*Binary
 			return nil, r.finishFailure(ctx, p, "start_failed", "8", "version", err)
 		}
 		if r.bin.Unit != nil {
-			return nil, r.failUnitStep(ctx, p, "start_failed", "8", "switch", err)
+			return nil, r.rollbackUnitAfter(ctx, p, "switch", err)
 		}
 		return nil, r.restore(ctx, p, err)
 	}
 	if err := r.syncInstallDir(); err != nil {
 		if r.bin.Unit != nil {
-			return nil, r.failUnitStep(ctx, p, "start_failed", "8", "switch", err)
+			return nil, r.rollbackUnitAfter(ctx, p, "switch", err)
 		}
 		return nil, r.recoveryError("sync install directory: %v", err)
 	}

@@ -449,10 +449,11 @@ Shiftgate logs the lifecycle command name and exit code and discards its
 output. A hook that leaves a background process holding either inherited
 lock descriptor can cause exit 75 until that process exits.
 
-A failure after the switch retains the intent and returns exit 3. For a
-post-switch intent, `recover` reports that automatic rollback arrives with
-hk 7814 and leaves the files untouched. The `stop`, `start`,
-`hooks.before_start` and `layout.symlink` keys are reserved.
+After a post-switch failure, Shiftgate restores the previous binary,
+restarts the unit and runs its readiness and health checks on a fresh timeout.
+Successful restoration holds the failed tag and returns exit 1. A failed
+rollback returns exit 3 and leaves an intent that `recover` can resume.
+The `stop`, `start`, `hooks.before_start` and `layout.symlink` keys are reserved.
 
 ### Push-based CI over SSH (alternative)
 

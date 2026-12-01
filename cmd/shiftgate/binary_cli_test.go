@@ -1,11 +1,13 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/mgh3326/shiftgate/internal/config"
@@ -203,6 +205,61 @@ func TestCLIBinaryUnitWithoutPreviousBuild(t *testing.T) {
 	}
 	if code, out := c.run("recover", "tool"); code != 3 || !strings.Contains(out, "state_dir must be provisioned") {
 		t.Fatalf("recover = %d %q, want exit 3 for a missing state_dir", code, out)
+	}
+}
+
+func TestCLIBinaryUnitRollbackFailureRestoresInstalledBuild(t *testing.T) {
+	c := binaryCLI(t, binaryEntry+`
+    unit: {name: tool.service, scope: user}
+    restart: [/usr/bin/true]
+    hooks:
+      ready: [/bin/sh, -c, 'test "$1" = rollback', ready, '{phase}']
+`)
+	dir := filepath.Dir(c.config)
+	path := filepath.Join(dir, "tool")
+	installed := []byte("#!/bin/sh\necho v1.1.0\n")
+	kept := []byte("#!/bin/sh\necho v1.0.0\n")
+	sum := fmt.Sprintf("%x", sha256.Sum256(kept))
+	backup := path + ".prev-v1.0.0-" + sum[:8]
+	for name, data := range map[string][]byte{
+		path: installed, backup: kept,
+		filepath.Join(dir, "systemctl"): []byte("#!/bin/sh\nprintf 'ActiveState=active\nMainPID=42\n'\n"),
+	} {
+		if err := os.WriteFile(name, data, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	info, err := os.Stat(backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stat := info.Sys().(*syscall.Stat_t)
+	st := state.Store{Dir: filepath.Join(dir, "state")}
+	err = st.SaveBinary("tool", &state.BinaryState{
+		InstalledTag: "v1.1.0", InstalledSHA256: fmt.Sprintf("%x", sha256.Sum256(installed)),
+		Kept: []state.BinaryRelease{{
+			Tag: "v1.0.0", SHA256: sum, Path: backup,
+			Inode: &state.BinaryInode{Dev: uint64(stat.Dev), Ino: uint64(stat.Ino)},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, output := c.run("rollback", "tool"); code != 1 || !strings.Contains(output, "previous binary restored") {
+		t.Fatalf("rollback = %d, %q", code, output)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != string(installed) {
+		t.Fatalf("restored bytes = %q, %v", got, err)
+	}
+	cur, err := st.LoadBinary("tool")
+	if err != nil || cur.Pending != nil || cur.InstalledTag != "v1.1.0" ||
+		cur.Hold == nil || cur.Hold.Tag != "v1.0.0" || cur.Hold.Reason != "health_failed" {
+		t.Fatalf("restored state = %+v, %v", cur, err)
+	}
+	if code, output := c.run("recover", "tool"); code != 0 || !strings.Contains(output, "idle") {
+		t.Fatalf("recover = %d, %q", code, output)
 	}
 }
 
