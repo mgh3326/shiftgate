@@ -53,6 +53,9 @@ func (g *Gate) finishRecorded(ctx context.Context, ss *session, operation string
 
 func (g *Gate) sendRecord(ctx context.Context, svc *config.Service, swap state.SwapRecord, operation string) error {
 	hook := g.Cfg.Record
+	if _, err := exec.LookPath(hook.Command[0]); err != nil {
+		return err
+	}
 	record := deployRecord{
 		Schema: "deploy-record/v0", Service: swap.Service, Target: hook.Target,
 		DeployedAt:  swap.Time.UTC().Format(time.RFC3339Nano),
