@@ -407,8 +407,9 @@ resumes it. See [the release-binary design](docs/release-binary-follow.md)
 for state and recovery details.
 
 For a systemd unit, set its name and `user` or `system` scope and supply an
-explicit `restart` command. The installed file must already have an
-identifiable version. The mergewake user unit, for example, uses:
+explicit `restart` command, or `stop` and `start` commands (see below). The
+installed file must already have an identifiable version. The mergewake user
+unit, for example, uses:
 
 ```yaml
 binaries:
@@ -432,8 +433,9 @@ binaries:
 Lifecycle commands take argv with an absolute executable path. They accept
 `{candidate}` (the candidate file), `{path}` (the installed path), `{tag}`,
 `{previous_tag}`, `{sha8}` and `{sha12}` (tag commit prefixes), `{op_id}`
-(the journaled operation ID), and `{phase}` (currently `forward`). Only
-`ready` accepts `{unit}`, and only `health` accepts `{pid}`.
+(the journaled operation ID), and `{phase}` (`forward`, or `rollback` while
+the previous build is restored). Only `ready` accepts `{unit}`, and only
+`health` accepts `{pid}`.
 
 - `preflight` runs a list of commands before staging. A failure holds the release.
 - `gate` runs before staging and again under the host lock before switching.
@@ -453,7 +455,32 @@ After a post-switch failure, Shiftgate restores the previous binary,
 restarts the unit and runs its readiness and health checks on a fresh timeout.
 Successful restoration holds the failed tag and returns exit 1. A failed
 rollback returns exit 3 and leaves an intent that `recover` can resume.
-The `stop`, `start` and `hooks.before_start` keys are reserved.
+
+Use `stop` and `start` in place of `restart` when something must run while
+the service is down, such as a database dump. They come together, exclude
+`restart` and need `unit`. `hooks.before_start` is a list of commands for that
+gap and needs them. Refused configurations exit 78.
+
+- The `gate` runs once, before `stop`: it authorizes the stop, and it is not
+  asked again once the service is down.
+- `stop` must leave the unit `inactive`. Then each `before_start` runs with
+  `{phase}` `forward`, shiftgate switches the binary and runs `start`, and
+  `ready` and the window follow as for `restart`.
+- If `stop` fails, the unit is not inactive after it, or a `before_start`
+  fails, nothing is switched. Shiftgate starts the unchanged build and runs
+  `ready` and the window on it, removes its staged file and exits 1 with hold
+  `stop_failed` or `before_start_failed`. Without the hold every tick would
+  stop and start the service again. If that verification fails, the exit is 3
+  and the intent stays for `recover`.
+- If `start` or a later check fails, the rollback stops the unit if it runs,
+  switches back, runs each `before_start` with `{phase}` `rollback`, starts the
+  unit and verifies it. The hold is `start_failed` or `health_failed`.
+- `recover` after a crash before the switch starts the unchanged build if the
+  unit is down, verifies it, and holds `interrupted`. After the switch it rolls
+  back as above.
+- A `before_start` that returned 0 is journaled and does not run again when a
+  rollback resumes. One whose result was not journaled runs again with the
+  same `{op_id}`, so such a command must accept a repeat.
 
 For versioned executables, set `layout.symlink` in place of `layout.file`.
 Use an existing, canonical, symlink-free `dir` dedicated to one configured
@@ -481,12 +508,15 @@ binaries:
     layout: {symlink: {dir: /home/opc/panewire-hub/bin, name: "panewire-{sha8}", link: panewire-current}}
     keep: 3
     unit: {name: panewire-hub.service, scope: system}
-    restart: ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "restart", "panewire-hub"]
+    stop: ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", "panewire-hub"]
+    start: ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start", "panewire-hub"]
     hooks:
       preflight:
         - ["{candidate}", "catalog", "list"]
         - ["{candidate}", "plan", "--grade", "B", "--t", "T2", "--role", "implementer", "--json"]
       gate: ["/usr/local/bin/panewire", "hub", "restart-gate"]
+      before_start:                       # after stop, before start: the MySQL dump and the inbox copy
+        - ["/home/opc/panewire-hub/bin/predeploy-dump.sh", "{tag}", "{op_id}"]
       ready: ["/usr/local/bin/panewire", "hub", "ready", "--timeout", "3m"]
       health: ["/usr/bin/curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:9377/healthz"]
       after_ready: ["/home/opc/panewire-hub/bin/postdeploy-errors.sh", "{tag}"]
