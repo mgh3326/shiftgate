@@ -1,0 +1,185 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/mgh3326/shiftgate/internal/config"
+	"github.com/mgh3326/shiftgate/internal/state"
+)
+
+func binaryCLI(t *testing.T, entry string) cli {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "services.yaml")
+	stateDir := filepath.Join(dir, "state")
+	if err := os.Mkdir(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	entry = strings.ReplaceAll(entry, "/unused", dir)
+	content := fmt.Sprintf("state_dir: %q\n%s", stateDir, entry)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return cli{t: t, config: path}
+}
+
+const binaryEntry = `
+binaries:
+  - name: tool
+    github: example/tool
+    asset: tool_{tag}
+    require_status: [deploy-ok]
+    version: ["{candidate}", "--version"]
+    layout: {file: /unused/tool}
+`
+
+func TestCLIBinaryConfigRefusals(t *testing.T) {
+	tests := []struct{ name, cfg, message string }{
+		{"missing placeholder", strings.Replace(binaryEntry, `"{candidate}"`, "/usr/bin/true", 1), "version must contain {candidate}"},
+		{"relative argv", strings.Replace(binaryEntry, `"{candidate}", "--version"`, `"sh", "{candidate}"`, 1), "version must start with an absolute path"},
+		{"duplicate name", strings.Replace(followCLIConfig, "name: web", "name: tool", 1) + binaryEntry, "duplicate name"},
+		{"symlink", strings.Replace(binaryEntry, "file: /unused/tool", "symlink: null", 1), "not supported yet"},
+	}
+	for _, key := range []string{"unit", "restart", "stop", "start", "hooks", "health_window"} {
+		tests = append(tests, struct{ name, cfg, message string }{key, binaryEntry + "    " + key + ": null\n", "not supported yet"})
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if code, out := binaryCLI(t, tc.cfg).run("follow", "tool"); code != 78 || !strings.Contains(out, tc.message) {
+				t.Fatalf("code=%d output=%q, want 78 and %q", code, out, tc.message)
+			}
+		})
+	}
+}
+
+func TestCLIBinaryCommands(t *testing.T) {
+	c := binaryCLI(t, binaryEntry)
+	for _, tc := range []struct {
+		args []string
+		code int
+		out  string
+	}{
+		{[]string{"hold", "tool", "--reason", "maintenance"}, 0, ""},
+		{[]string{"follow", "tool"}, 0, "follow tool: held (manual: maintenance)\n"},
+		{[]string{"status", "tool"}, 0, "held (manual: maintenance)"},
+		{[]string{"unhold", "tool"}, 0, ""},
+		{[]string{"recover", "tool"}, 0, "recover tool: idle\n"},
+		{[]string{"rollback", "tool"}, 1, "no kept binary to roll back to"},
+		{[]string{"deploy", "tool", "--release", "latest"}, 2, "must be vX.Y.Z"},
+	} {
+		if code, output := c.run(tc.args...); code != tc.code || !strings.Contains(output, tc.out) {
+			t.Fatalf("%v = %d, %q; want %d and %q", tc.args, code, output, tc.code, tc.out)
+		}
+	}
+	code, output := c.run("status", "--json")
+	var statuses []map[string]any
+	if code != 0 || json.Unmarshal([]byte(output), &statuses) != nil || len(statuses) != 1 ||
+		statuses[0]["name"] != "tool" || statuses[0]["kind"] != "binary" {
+		t.Fatalf("status --json = %d, %q", code, output)
+	}
+	for _, key := range []string{"installed_tag", "sha256", "previous", "hold", "manual_hold", "gate", "last_op"} {
+		if _, ok := statuses[0][key]; !ok {
+			t.Fatalf("status --json missing %q: %q", key, output)
+		}
+	}
+}
+
+func TestCLIContainerManualHoldOutput(t *testing.T) {
+	c := binaryCLI(t, followCLIConfig)
+	cfg, err := config.Load(c.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := (state.Store{Dir: cfg.StateDir}).Save(&state.State{Service: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	if code, output := c.run("hold", "web", "--reason", "maintenance"); code != 0 {
+		t.Fatalf("hold = %d, %q", code, output)
+	}
+	if code, output := c.run("follow", "web", "--tag", "main"); code != 0 || output != "follow web: held (manual: maintenance)\n" {
+		t.Fatalf("follow = %d, %q", code, output)
+	}
+	if code, output := c.run("unhold", "web"); code != 0 {
+		t.Fatalf("unhold = %d, %q", code, output)
+	}
+}
+
+func TestCLIBinaryRejectsOverlappingFiles(t *testing.T) {
+	second := binaryEntry[strings.Index(binaryEntry, "  - name:"):]
+	second = strings.Replace(second, "name: tool", "name: other", 1)
+	for _, suffix := range []string{"tool", "tool.prev-v1.0.0-01234567", config.BinaryWorkPrefix("tool") + "01234567.backup", config.BinaryWorkPrefix("tool") + "01234567.stage"} {
+		t.Run(suffix, func(t *testing.T) {
+			entry := binaryEntry + strings.Replace(second, "/unused/tool", "/unused/"+suffix, 1)
+			code, out := binaryCLI(t, entry).run("status", "--json")
+			if code != 78 || !strings.Contains(out, "overlapping binary paths") {
+				t.Fatalf("overlapping config = %d, %q, want exit 78", code, out)
+			}
+		})
+	}
+}
+
+func TestCLIBinaryRejectsParentTraversalInLayout(t *testing.T) {
+	dir := t.TempDir()
+	release := filepath.Join(dir, "releases", "bin")
+	if err := os.MkdirAll(release, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(dir, "alias")
+	if err := os.Symlink(release, alias); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the .. component in the raw input to exercise kernel path semantics.
+	path := alias + "/../tool"
+	cfg := strings.Replace(binaryEntry, "/unused/tool", fmt.Sprintf("%q", path), 1)
+	code, out := binaryCLI(t, cfg).run("status", "--json")
+	if code != 78 || !strings.Contains(out, "layout.file must not contain ..") {
+		t.Fatalf("ambiguous config = %d, %q, want exit 78", code, out)
+	}
+}
+
+func TestCLIBinaryRequiresProvisionedStateDirectory(t *testing.T) {
+	c := binaryCLI(t, binaryEntry)
+	missing := filepath.Join(filepath.Dir(c.config), "state")
+	if err := os.Remove(missing); err != nil {
+		t.Fatal(err)
+	}
+	code, out := c.run("status", "--json")
+	if code != 78 || !strings.Contains(out, "state_dir must be provisioned") {
+		t.Fatalf("missing state_dir = %d, %q, want exit 78", code, out)
+	}
+	if _, err := os.Lstat(missing); !os.IsNotExist(err) {
+		t.Fatalf("CLI created missing state_dir: %v", err)
+	}
+}
+
+func TestCLIBinaryRequiresCanonicalInstallPath(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(dir, "alias")
+	if err := os.Symlink(dir, alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ path, reason string }{
+		{"tool", "absolute file path"},
+		{dir + "/./tool", "must be clean"},
+		{alias + "/tool", "parent contains a symlink"},
+		{filepath.Join(dir, strings.Repeat("x", 226)), "basename exceeds 200 bytes"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			entry := strings.Replace(binaryEntry, "/unused/tool", fmt.Sprintf("%q", tc.path), 1)
+			if code, out := binaryCLI(t, entry).run("status", "--json"); code != 78 || !strings.Contains(out, tc.reason) {
+				t.Fatalf("layout %q = %d, %q, want exit 78 and %q", tc.path, code, out, tc.reason)
+			}
+		})
+	}
+}

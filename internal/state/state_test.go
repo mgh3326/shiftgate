@@ -2,6 +2,7 @@ package state_test
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -64,5 +65,48 @@ func TestLoadOldStateWithoutLastOpID(t *testing.T) {
 	}
 	if _, ok := m["last_op_id"]; ok {
 		t.Fatalf("last_op_id should be omitted when empty, got %s", string(b))
+	}
+}
+
+func TestSaveBinaryRequiresSyncableStateParent(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires a user subject to directory permission checks")
+	}
+	root := filepath.Join(t.TempDir(), "state")
+	st := state.Store{Dir: root}
+	lock, err := st.LockService("tool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Unlock()
+	if err := os.Chmod(root, 0o100); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(root, 0o700)
+	pending := &state.BinaryState{Pending: &state.BinaryIntent{Phase: state.BinaryStarting}}
+	if err := st.SaveBinary("tool", pending); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("journal write with unsyncable state parent = %v, want permission error", err)
+	}
+}
+
+func TestSaveBinaryAllowsTraverseOnlyProvisionedAncestor(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires a user subject to directory permission checks")
+	}
+	ancestor := filepath.Join(t.TempDir(), "ancestor")
+	st := state.Store{Dir: filepath.Join(ancestor, "nested", "state")}
+	lock, err := st.LockService("tool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Unlock()
+
+	if err := os.Chmod(ancestor, 0o100); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(ancestor, 0o700)
+	pending := &state.BinaryState{Pending: &state.BinaryIntent{Phase: state.BinaryStarting}}
+	if err := st.SaveBinary("tool", pending); err != nil {
+		t.Fatalf("journal write under provisioned ancestor: %v", err)
 	}
 }

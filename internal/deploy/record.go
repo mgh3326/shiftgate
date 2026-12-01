@@ -83,6 +83,16 @@ func (g *Gate) sendRecord(ctx context.Context, svc *config.Service, swap state.S
 	if err != nil {
 		return err
 	}
+	if err := runRecordCommand(ctx, hook, payload); err != nil {
+		return err
+	}
+	if headErr != nil || previousErr != nil {
+		return fmt.Errorf("could not read an image revision label")
+	}
+	return nil
+}
+
+func runRecordCommand(ctx context.Context, hook *config.Record, payload []byte) error {
 	commandCtx, cancelCommand := context.WithTimeout(ctx, hook.Timeout.D())
 	defer cancelCommand()
 	readyRead, readyWrite, err := os.Pipe()
@@ -128,9 +138,6 @@ func (g *Gate) sendRecord(ctx context.Context, svc *config.Service, swap state.S
 			return commandCtx.Err()
 		}
 		return err
-	}
-	if headErr != nil || previousErr != nil {
-		return fmt.Errorf("could not read an image revision label")
 	}
 	return nil
 }

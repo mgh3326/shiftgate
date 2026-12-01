@@ -690,3 +690,47 @@ func TestCheckIntentWrittenDuringProbe(t *testing.T) {
 		}
 	}
 }
+
+func TestFollowManualHoldSkipsRegistryAndAllowsExplicitDeploy(t *testing.T) {
+	h := newHarness(t)
+	reg := withRegistry(t, h)
+	reg.push("main", digest(1))
+	if err := h.gate.Hold(t.Context(), "web", "maintenance"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := follow(t, h)
+	if err != nil || res.Action != deploy.FollowHeld || res.Reason != "manual: maintenance" || res.Tag != "main" {
+		t.Fatalf("held follow = %+v, %v", res, err)
+	}
+	if reg.tokenCalls != 0 || len(h.docker.callsWith("pull")) != 0 || h.state().ManualHold == nil {
+		t.Fatal("manual hold must be stored and checked before the registry and Docker")
+	}
+	h.mustDeploy(1)
+	if h.state().Active.Digest != digest(1) || h.state().ManualHold == nil {
+		t.Fatal("explicit deploy must succeed and preserve the manual hold")
+	}
+	if err := h.gate.Unhold(t.Context(), "web"); err != nil {
+		t.Fatal(err)
+	}
+	res, err = follow(t, h)
+	if err != nil || res.Action != deploy.FollowUpToDate || reg.tokenCalls == 0 || h.state().ManualHold != nil {
+		t.Fatalf("unheld follow = %+v, %v; registry calls=%d", res, err, reg.tokenCalls)
+	}
+}
+
+func TestFollowManualHoldPreservesRecoveryRequired(t *testing.T) {
+	h := newHarness(t)
+	h.mustDeploy(1)
+	s := h.state()
+	s.ManualHold = &state.ManualHold{Reason: "maintenance"}
+	s.Pending = &state.Intent{Op: "deploy", OpID: "unfinished", Phase: state.PhaseStarting}
+	if err := h.store.Save(s); err != nil {
+		t.Fatal(err)
+	}
+	reg := withRegistry(t, h)
+	reg.push("main", digest(2))
+	res, err := follow(t, h)
+	if deploy.ExitCode(err) != 3 || res != nil || reg.tokenCalls != 0 {
+		t.Fatalf("follow with pending and hold = %+v, %v; registry calls=%d", res, err, reg.tokenCalls)
+	}
+}

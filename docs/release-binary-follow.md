@@ -70,7 +70,7 @@ binaries:
     recheck: 5m
     version: ["{candidate}", "version"]   # must print exactly the tag on its first line
     layout: {file: /home/opc/.local/bin/mergewake}   # replaced in place; the wrapper beside it is never touched
-    keep: 3                               # kept as <path>.prev-<tag>
+    keep: 3                               # kept as <path>.prev-<tag>-<sha8>
     unit: {name: mergewake.service, scope: user}     # scope user|system; ActiveState and MainPID via systemctl show
     restart: ["/usr/bin/systemctl", "--user", "restart", "mergewake"]
     hooks:
@@ -125,7 +125,8 @@ shiftgate does not print hook output, only the hook name and rc.
 **Record.** Each attempt from step 4 on gives the `record` hook of PR #14 one
 deploy-record/v0 with the same 15 keys: `service` = name; `target` = `record.target`;
 `head_sha` = the tag commit (`.sha` of the status call); `deployed_ref` =
-`<asset>@sha256:<sum>`; `previous_ref` = `<previous asset>@sha256:<previous sum>` (M12; both are kept in state with `installed_tag`); `release` =
+`<asset>@sha256:<sum>`; `previous_ref` = `<previous asset>@sha256:<previous sum>`
+or the local reference described in the filesystem contract (M12); `release` =
 the tag; `source` = `shiftgate <op> op <op_id>`; `result`, `failed_step`,
 `failed_step_name` from table 2; `job_id`, `approval_ref` null; `included_prs` `[]`.
 
@@ -157,8 +158,8 @@ Containers and binaries under different `state_dir`s do not share a lock:
 nothing in the mergewake daemon or the hub depends on a container flip.
 
 **Replay.** Every action from step 7 on is idempotent and checked before it is
-taken. The previous binary is kept by **copy** (`<path>.prev-<tag>`, or the old
-symlink target), never moved. A restore writes `<path>.new` from that copy, gives it the SELinux context of
+taken. The previous binary is kept by **copy** (`<path>.prev-<tag>-<sha8>`, or the old
+symlink target), never moved. A restore writes a private work file from that copy, gives it the SELinux context of
 the final path (as in step 7), renames it over `<path>`, and verifies the final
 path's context. Before any switch or restore, shiftgate compares the installed
 file's sha256 and context (or the link's target) with what the step wants; if
@@ -179,8 +180,8 @@ leaves a phase that `recover` can repeat safely.
 | 4 | `version` prints the tag (M3, H1) | the same | file removed | 1 | **yes** `bad_version` | failure | OnFailure |
 | 5 | `preflight` hooks (H2) | the same | file removed | 1 | **yes** `preflight_failed` | failure | OnFailure |
 | 6 | host lock; early `gate` (H3, H4), to avoid staging while busy | the same | file kept for the next tick | 0 (`waiting gate`) on 3; 1 on other | no | no | only on rc other than 0/3 |
-| 7 | intent `phase: staging`; copy the previous binary to its kept name (M5, H11); stage the candidate without switching anything (file: `<path>.new` in the same directory, chmod, SELinux context of the final path (H6); symlink: `<dir>/<name>`, context); re-hash the staged file (M2) | kept copy; staged file | staged file removed; intent cleared | 1 | **yes** `stage_failed` | failure | OnFailure |
-| 8 | intent `phase: starting`; authoritative `gate` (rc 3 or other → remove the staged file, clear the intent, exit as in 6: nothing was switched); `stop` (when set); `before_start` hooks (H5); switch (rename `<path>.new` over `<path>` (M6), or switch the symlink); verify the final path's context (H6); `start` — or `restart` | **service restarted on the new binary** | on success: step 9, or straight to step 11 when the binary has no `unit` (shiftgate itself: nothing to restart; the `version` check of step 4 is re-run on the final path instead, and a failure there restores the previous file as in step 10 and exits 1). On failure after the switch: step 10. On failure before it (nothing switched): `start` the unchanged service if it was stopped, then run step 10's `ready` and window on it without any switch. Both pass: remove the staged file, clear the intent, exit 1, hold `start_failed`. They fail: 10b (exit 3, intent kept). The start fails: 10c (`rollback_start`, exit 3) | from 10 | from 10 | from 10 | from 10 |
+| 7 | intent `phase: staging`; copy the previous binary to its kept name (M5, H11); stage the candidate without switching anything (file: a private work file in the same directory, chmod, SELinux context of the final path (H6); symlink: `<dir>/<name>`, context); re-hash the staged file (M2) | kept copy; staged file | staged file removed; intent cleared | 1 | **yes** `stage_failed` | failure | OnFailure |
+| 8 | intent `phase: starting`; authoritative `gate` (rc 3 or other → remove the staged file, clear the intent, exit as in 6: nothing was switched); `stop` (when set); `before_start` hooks (H5); switch (rename the private work file over `<path>` (M6), or switch the symlink); verify the final path's context (H6); `start` — or `restart` | **service restarted on the new binary** | on success: step 9, or straight to step 11 when the binary has no `unit` (shiftgate itself: nothing to restart; the `version` check of step 4 is re-run on the final path instead, and a failure there restores the previous file as in step 10 and exits 1). On failure after the switch: step 10. On failure before it (nothing switched): `start` the unchanged service if it was stopped, then run step 10's `ready` and window on it without any switch. Both pass: remove the staged file, clear the intent, exit 1, hold `start_failed`. They fail: 10b (exit 3, intent kept). The start fails: 10c (`rollback_start`, exit 3) | from 10 | from 10 | from 10 | from 10 |
 | 9 | intent `phase: verifying`; wait (bounded, 10 s) for a non-zero MainPID and pin it; `ready` once (M8, H8, H9); the MainPID must still be the pinned one (`exec` keeps the PID, so a different PID means the unit restarted, which is a failure); `after_ready` (H10); the window: the unit stays `active` with the pinned MainPID (core) and `health {pid}` passes every interval (M9, H8) | the same | on success: step 11. On failure: step 10 | from 10 | from 10 | from 10 | from 10 |
 | 10 | intent `phase: rolling_back`, `rollback_step` updated before each action: restore the previous binary from its kept copy (or switch the symlink back), `stop`+`start` or `restart`, then `ready` and the window on it (M10, H11). On success: one atomic state write (the hold, the previous tag back as `installed_tag`, intent `phase: rollback_finalizing` holding the failure record payload); the `record` hook with that payload (kept for retry on failure, as in 11b); clear the intent; exit 1 | previous restored | — | 1 | **yes** `health_failed` or `start_failed` | failure, `failed_step` = the step of 8/9 that failed | OnFailure (one) |
 | 10b | in 10, the previous fails `ready` or the window (M11) | both tried | nothing more; no loop; intent kept | 3 | yes | failure, `failed_step: rollback_health` | OnFailure (one) |
@@ -196,6 +197,57 @@ Exit 1 means: **the previous binary is what runs**. Exit 3 means a person must
 look: `shiftgate status <bin>` names the phase and the failed rollback step,
 and `recover` acts on it. This matches the container meaning. Unlike `render`,
 an exit 3 here always leaves an intent for `recover` to act on.
+
+### Filesystem contract
+
+This contract covers the unitless `layout.file` path. The operator provisions
+`state_dir` and controls writes to it and the install directory. Recovery
+requires the layout and its parent chain to stay available for an open intent.
+It returns exit 3 if the configured path differs from the intent or it
+cannot identify the files needed to undo the switch.
+
+- **A — Install path.** Config load requires an absolute, clean path without
+  a `..` component, a symlink in its parent chain, or a basename over 200
+  bytes. Path validation failures return 78. Step 8 checks the parent
+  again before rename. If it changed, shiftgate removes its own staging
+  file, returns exit 1 with `install directory changed during the run`,
+  and sets no hold. The owner controls writes between the check and rename.
+- **B — File names.** Kept copies use `<path>.prev-<tag>-<sha8>` where
+  `sha8` is the first eight hex digits of the file checksum. Work files
+  use `.<base8>.<opid8>.<kind>` in the install directory. `base8` is
+  the first eight hex digits of SHA-256 of the basename. `opid8` is the
+  first eight digits of the operation ID. The kinds are `stage`,
+  `restore`, and `backup`. Private names are under 32 bytes. Binary
+  configs must have distinct paths and avoid other binaries' kept and
+  private work names.
+- **C — File ownership.** Shiftgate journals each private name before
+  creating it with `O_EXCL`. It saves the device and inode before
+  writing bytes. Completion records that the bytes, mode, owner,
+  context and fsync are finished. The private stage or restore file
+  renames directly over the installed file. A crash before the inode
+  is recorded leaves the private name in the diagnostic. The same
+  operation may recreate its reserved stage during recovery. An
+  occupied foreign kept path returns exit 1 with its path and sets
+  no hold. Kept files are published with Linux
+  `renameat2(RENAME_NOREPLACE)` or a link and unlink on other platforms.
+  Creation, publication, rename, cleanup and directory fsync use the
+  install directory handle opened at step 7. The directory is synced
+  before advancing or clearing a rename-dependent intent, including
+  when recovery sees the restored bytes already present.
+- **D — Journal durability.** Configs with binaries require an existing
+  `state_dir`. Shiftgate syncs this directory before saving the journal
+  and syncs the state file and its per-binary directory on atomic
+  publication. Provisioning and durability above `state_dir` belong
+  to the operator.
+- **E — Layout identity.** The intent stores `layout.file`. Recovery
+  checks it before touching files for the operation.
+- **F — Installed drift.** Follow verifies a tracked executable against
+  its recorded SHA-256 before querying GitHub or reporting `up_to_date`.
+  A missing or changed file returns exit 1 with `drift` and preserves
+  state and backups.
+- **G — Adopted records.** When the previous file was adopted and has no
+  release asset metadata, `previous_ref` is
+  `local:<kept copy basename>@sha256:<sum>`.
 
 ## 6. The merged invariant table
 

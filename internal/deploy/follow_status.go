@@ -15,7 +15,7 @@ import (
 // followStatus returns an empty reason only after every required status passed.
 func (g *Gate) followStatus(ctx context.Context, ss *session, digest string, releaseHold bool) (string, error) {
 	cur, svc := ss.cur, ss.svc
-	if cached := cur.Gate; cached != nil && cached.Verdict == FollowWaiting && cached.Reason != "" && g.now().Before(cached.CheckedAt.Add(svc.Follow.Recheck.D())) {
+	if cached := cur.Gate; cached != nil && g.freshWaiting(cached.Verdict, cached.Reason, cached.CheckedAt, svc.Follow.Recheck.D()) {
 		if releaseHold {
 			if err := g.Store.Save(cur); err != nil {
 				return "", fail(CodeFailed, "release follow hold: %v", err)
@@ -61,7 +61,16 @@ type commitStatus struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+func (g *Gate) freshWaiting(verdict, reason string, checkedAt time.Time, recheck time.Duration) bool {
+	return verdict == FollowWaiting && reason != "" && g.now().Before(checkedAt.Add(recheck))
+}
+
 func (g *Gate) githubStatus(ctx context.Context, repo, revision string, required []string) string {
+	_, reason := g.githubCommitStatus(ctx, repo, revision, required)
+	return reason
+}
+
+func (g *Gate) githubCommitStatus(ctx context.Context, repo, revision string, required []string) (commit, reason string) {
 	const unreadable = "status_unreadable"
 	base := g.GitHubBaseURL
 	if base == "" {
@@ -72,7 +81,7 @@ func (g *Gate) githubStatus(ctx context.Context, repo, revision string, required
 	endpoint := strings.TrimRight(base, "/") + "/repos/" + repo + "/commits/" + revision + "/status?per_page=100"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return unreadable
+		return "", unreadable
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	client := http.Client{
@@ -83,19 +92,20 @@ func (g *Gate) githubStatus(ctx context.Context, repo, revision string, required
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return unreadable
+		return "", unreadable
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return unreadable
+		return "", unreadable
 	}
 	var result struct {
+		SHA      string         `json:"sha"`
 		Statuses []commitStatus `json:"statuses"`
 	}
 	const maxBody = 1 << 20
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil || len(body) > maxBody || json.Unmarshal(body, &result) != nil || result.Statuses == nil {
-		return unreadable
+		return "", unreadable
 	}
 	latest := make(map[string]commitStatus)
 	for _, status := range result.Statuses {
@@ -113,10 +123,10 @@ func (g *Gate) githubStatus(ctx context.Context, repo, revision string, required
 				pending = "status_pending:" + name
 			}
 		case status.State == "failure" || status.State == "error":
-			return "status_failed:" + name
+			return result.SHA, "status_failed:" + name
 		case status.State != "success":
-			return unreadable
+			return "", unreadable
 		}
 	}
-	return pending
+	return result.SHA, pending
 }
