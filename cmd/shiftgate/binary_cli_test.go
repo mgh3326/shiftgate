@@ -48,12 +48,31 @@ func TestCLIBinaryConfigRefusals(t *testing.T) {
 		{"duplicate name", strings.Replace(followCLIConfig, "name: web", "name: tool", 1) + binaryEntry, "duplicate name"},
 		{"symlink", strings.Replace(binaryEntry, "file: /unused/tool", "symlink: null", 1), "not supported yet"},
 	}
-	for _, key := range []string{"unit", "restart", "stop", "start", "hooks", "health_window"} {
+	for _, key := range []string{"stop", "start"} {
 		tests = append(tests, struct{ name, cfg, message string }{key, binaryEntry + "    " + key + ": null\n", "not supported yet"})
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			if code, out := binaryCLI(t, tc.cfg).run("follow", "tool"); code != 78 || !strings.Contains(out, tc.message) {
+				t.Fatalf("code=%d output=%q, want 78 and %q", code, out, tc.message)
+			}
+		})
+	}
+}
+
+func TestCLIBinaryUnitConfigRefusals(t *testing.T) {
+	const unit = "    unit: {name: tool.service, scope: user}\n"
+	const restart = "    restart: [/usr/bin/true]\n"
+	for _, tc := range []struct{ name, extra, message string }{
+		{"before_start", "    hooks: {before_start: null}\n", "hooks.before_start is not supported yet"},
+		{"pid outside health", "    hooks: {gate: [/usr/bin/true, '{pid}']}\n", "placeholder {pid}"},
+		{"unit outside ready", unit + restart + "    hooks: {after_ready: [/usr/bin/true, '{unit}']}\n", "placeholder {unit}"},
+		{"missing restart", unit, "unit requires restart"},
+		{"missing window", unit + restart + "    hooks: {health: [/usr/bin/true, '{pid}']}\n", "health requires health_window"},
+		{"relative restart", unit + "    restart: [systemctl]\n", "restart must start with an absolute path"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if code, out := binaryCLI(t, binaryEntry+tc.extra).run("follow", "tool"); code != 78 || !strings.Contains(out, tc.message) {
 				t.Fatalf("code=%d output=%q, want 78 and %q", code, out, tc.message)
 			}
 		})
