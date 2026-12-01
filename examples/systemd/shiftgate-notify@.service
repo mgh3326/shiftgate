@@ -1,0 +1,6 @@
+[Unit]
+Description=Notify about failed shiftgate unit %i
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/shiftgate-notify %i

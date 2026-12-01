@@ -318,6 +318,47 @@ skips the service.
 Dagu 2.21. The check DAG loads the ping URL from
 `/etc/shiftgate/dagu.env` with `dotenv`.
 
+**systemd.** [`examples/systemd/`](examples/systemd/) provides a timer for
+each job. Install the units and the example notifier from the repository root:
+
+```sh
+sudo install -m 0644 examples/systemd/shiftgate-follow@.service /etc/systemd/system/
+sudo install -m 0644 examples/systemd/shiftgate-follow@.timer /etc/systemd/system/
+sudo install -m 0644 examples/systemd/shiftgate-check.service /etc/systemd/system/
+sudo install -m 0644 examples/systemd/shiftgate-check.timer /etc/systemd/system/
+sudo install -m 0644 examples/systemd/shiftgate-prune.service /etc/systemd/system/
+sudo install -m 0644 examples/systemd/shiftgate-prune.timer /etc/systemd/system/
+sudo install -m 0644 examples/systemd/shiftgate-notify@.service /etc/systemd/system/
+sudo install -m 0755 examples/systemd/shiftgate-notify.example.sh /usr/local/bin/shiftgate-notify
+sudo install -d -m 0755 /etc/shiftgate/follow
+printf 'TAG=main\n' | sudo tee /etc/shiftgate/follow/web.env >/dev/null
+sudo chmod 0640 /etc/shiftgate/follow/web.env
+sudo systemctl daemon-reload
+sudo systemctl enable --now shiftgate-follow@web.timer
+```
+
+`/etc/shiftgate/follow/web.env`는 `TAG=<tag>` 한 줄만 둡니다. 예시 알림
+프로그램은 `logger`에 실패한 unit을 기록합니다. 호스트는
+`/usr/local/bin/shiftgate-notify` 실행 파일을 제공해야 하며, 이를 webhook
+전달기, `panewire emit` 래퍼 또는 `logger` 구현으로 바꿀 수 있습니다.
+저장소에는 logger 예시만 포함합니다.
+
+follow timer는 부팅 2분 뒤 시작하고, 각 run이 끝난 뒤 60초 후 다음 run을
+시작하므로 겹치지 않습니다. check timer도 이전 run이 끝난 뒤 60초마다
+실행됩니다. check의 ping URL 방식은 배포하지 않습니다. 이 방식을 쓰려면
+호스트가 별도 env 파일을 제공하고 `shiftgate-check.service`의 로컬 사본을
+`EnvironmentFile=`과 `--ping-url-env HC_PING_URL`을 사용하도록 설정하세요.
+prune은 매일 현지 시간 04:17에 실행되고, 꺼져 있던 동안 놓친 실행은 다음
+부팅 때 보충됩니다.
+
+종료 코드 0은 성공, 75는 lock 점유(성공으로 취급하고 다음 run에 재시도),
+1은 실패(이전 colour가 계속 트래픽을 받음), 3은 복구 필요, 78은 설정
+거부를 뜻합니다. 손으로 고른 digest를 실행하는 동안 follow를 멈추려면:
+
+```sh
+sudo systemctl stop shiftgate-follow@web.timer
+```
+
 **cron.** The same with `/etc/cron.d/shiftgate` (the user `deploy` is the
 one that runs shiftgate; `logger` sends the output to the journal, which
 rotates it):

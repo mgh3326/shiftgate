@@ -1,0 +1,10 @@
+[Unit]
+Description=Run shiftgate prune daily
+
+[Timer]
+OnCalendar=*-*-* 04:17:00
+Persistent=true
+Unit=shiftgate-prune.service
+
+[Install]
+WantedBy=timers.target

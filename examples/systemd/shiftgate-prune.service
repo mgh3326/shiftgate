@@ -1,0 +1,6 @@
+[Unit]
+Description=Prune unused shiftgate images
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/shiftgate prune

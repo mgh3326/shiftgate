@@ -1,0 +1,10 @@
+[Unit]
+Description=Run shiftgate check every minute
+
+[Timer]
+OnUnitInactiveSec=60s
+AccuracySec=5s
+Unit=shiftgate-check.service
+
+[Install]
+WantedBy=timers.target

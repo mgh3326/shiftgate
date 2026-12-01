@@ -1,0 +1,8 @@
+[Unit]
+Description=Check shiftgate services and heal the active colour
+OnFailure=shiftgate-notify@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/shiftgate check --heal
+SuccessExitStatus=75
