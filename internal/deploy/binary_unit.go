@@ -206,17 +206,17 @@ func (r *binaryRun) checkUnit(ctx context.Context, p *state.BinaryIntent, phase 
 	if phase == "forward" {
 		r.hook(ctx, p, phase, "after_ready", r.bin.Hooks.AfterReady, 0)
 	}
-	if err := r.checkHealthWindow(ctx, p, phase, pid); err != nil {
-		return &state.BinaryFailure{Reason: "health_failed", Step: "9", Name: "health", Detail: err.Error()}
+	if len(r.bin.Hooks.Health) > 0 {
+		if err := r.checkHealthWindow(ctx, p, phase, pid); err != nil {
+			return &state.BinaryFailure{Reason: "health_failed", Step: "9", Name: "health", Detail: err.Error()}
+		}
 	}
 	return nil
 }
 
 func (r *binaryRun) checkHealthWindow(ctx context.Context, p *state.BinaryIntent, phase string, pid int) error {
-	duration, interval := time.Duration(0), time.Duration(0)
-	if w := r.bin.HealthWindow; w != nil {
-		duration, interval = w.Duration.D(), w.Interval.D()
-	}
+	w := r.bin.HealthWindow
+	duration, interval := w.Duration.D(), w.Interval.D()
 	end := time.Now().Add(duration)
 	checkStatus := func() error {
 		status, err := r.readUnit(ctx)

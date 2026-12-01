@@ -182,11 +182,17 @@ func (b *Binary) validateLifecycle(where string, bad func(string, ...any)) {
 		if u.Name == "" || strings.HasPrefix(u.Name, "-") || strings.ContainsAny(u.Name, " \t\r\n/") {
 			bad("%s: unit.name must name a systemd unit", where)
 		}
+		if b.Restart == nil {
+			bad("%s: unit requires restart", where)
+		}
 		if u.Scope != "user" && u.Scope != "system" {
 			bad("%s: unit.scope must be user or system", where)
 		}
 	} else if b.Restart != nil || b.Hooks.Ready != nil || b.Hooks.Health != nil {
 		bad("%s: restart, hooks.ready and hooks.health require unit", where)
+	}
+	if b.Hooks.Health != nil && b.HealthWindow == nil {
+		bad("%s: health requires health_window", where)
 	}
 	if w := b.HealthWindow; w != nil {
 		if w.Duration.D() < 10*time.Second || w.Duration.D() > 30*time.Minute {

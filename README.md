@@ -348,7 +348,7 @@ hand-picked version.
 
 ### Following a release binary
 
-Use `binaries:` for a unitless executable installed at a single file path.
+Use `binaries:` for executables installed at a single file path.
 `shiftgate follow shiftgate` checks the latest published GitHub release, its
 required commit statuses and the asset checksum before replacing the file.
 The version command must print the release tag on its own line. A
@@ -375,8 +375,45 @@ the supplied candidate with its `version` subcommand and prints the `vX.Y.Z` tag
 for the newest kept copy, and `recover shiftgate` after an interrupted
 install. `hold shiftgate --reason TEXT` pauses follow and `unhold shiftgate`
 resumes it. See [the release-binary design](docs/release-binary-follow.md)
-for state and recovery details. Binary lifecycle hooks, restart and the
-symlink layout come in later releases.
+for state and recovery details.
+
+For a systemd service, set `unit.name`, `unit.scope` (`user` or `system`), and
+an explicit `restart` argv. Shiftgate pins the unit's MainPID before running
+`hooks.ready` once and checks the PID again afterward. Optional
+`hooks.after_ready` logs its exit code. If `hooks.health` is configured,
+`health_window` requires a duration of 10s–30m and an interval of at least 1s.
+Throughout that window the unit must stay active with the pinned PID and
+each health check must pass. A restart or verification failure rolls back to
+the previous binary and verifies it.
+
+Run `hooks.preflight` as a list of argv before staging. The `hooks.gate`
+command runs under the host lock before staging and again before switching.
+Exit 3 waits until the next follow. Any other nonzero exit fails the run
+without setting a hold. Commands run directly. Executable paths must be
+absolute, including after placeholder expansion. Shiftgate logs the hook name
+and exit code. Placeholders include `{candidate}`, `{path}`, `{tag}`,
+`{previous_tag}`, `{sha8}`, `{sha12}`, `{op_id}`, and `{phase}` (`forward` or
+`rollback`). Use `{unit}` in `ready` and `{pid}` in `health`.
+
+```yaml
+binaries:
+  - name: mergewake
+    github: mgh3326/mergewake
+    asset: mergewake-linux-arm64
+    require_status: [deploy-ok]
+    recheck: 5m
+    version: ["{candidate}", "version"]
+    layout: {file: /home/opc/.local/bin/mergewake}
+    keep: 3
+    unit: {name: mergewake.service, scope: user}
+    restart: ["/usr/bin/systemctl", "--user", "restart", "mergewake"]
+    hooks:
+      ready: ["/home/opc/.local/bin/mergewake-health", "--ready", "{unit}"]
+      health: ["/home/opc/.local/bin/mergewake-health", "{pid}"]
+    health_window: {duration: 3m, interval: 5s}
+    timeout: 15m
+```
+
 
 ### Push-based CI over SSH (alternative)
 

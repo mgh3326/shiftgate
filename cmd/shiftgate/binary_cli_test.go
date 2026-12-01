@@ -42,11 +42,25 @@ binaries:
 `
 
 func TestCLIBinaryConfigRefusals(t *testing.T) {
+	const unit = "    unit: {name: tool.service, scope: user}\n"
+	const restart = "    restart: [/usr/bin/true]\n"
+	const health = "    hooks: {health: [/usr/bin/true, '{pid}']}\n"
 	tests := []struct{ name, cfg, message string }{
 		{"missing placeholder", strings.Replace(binaryEntry, `"{candidate}"`, "/usr/bin/true", 1), "version must contain {candidate}"},
 		{"relative argv", strings.Replace(binaryEntry, `"{candidate}", "--version"`, `"sh", "{candidate}"`, 1), "version must start with an absolute path"},
 		{"duplicate name", strings.Replace(followCLIConfig, "name: web", "name: tool", 1) + binaryEntry, "duplicate name"},
 		{"symlink", strings.Replace(binaryEntry, "file: /unused/tool", "symlink: null", 1), "not supported yet"},
+		{"before_start", binaryEntry + "    hooks: {before_start: null}\n", "not supported yet"},
+		{"pid in ready", binaryEntry + unit + restart + "    hooks: {ready: [/usr/bin/true, '{pid}']}\n", "placeholder {pid} is not valid for hooks.ready"},
+		{"health without unit", binaryEntry + health + "    health_window: {duration: 10s, interval: 1s}\n", "require unit"},
+		{"relative hook argv", binaryEntry + "    hooks: {gate: [relative]}\n", "hooks.gate must start with an absolute path"},
+		{"unit without restart", binaryEntry + unit, "unit requires restart"},
+		{"health without window", binaryEntry + unit + restart + health, "health requires health_window"},
+		{"restart without unit", binaryEntry + restart, "require unit"},
+		{"short window", binaryEntry + unit + restart + health + "    health_window: {duration: 9s, interval: 1s}\n", "health_window.duration must be between"},
+		{"long window", binaryEntry + unit + restart + health + "    health_window: {duration: 31m, interval: 1s}\n", "health_window.duration must be between"},
+		{"short interval", binaryEntry + unit + restart + health + "    health_window: {duration: 10s, interval: 900ms}\n", "health_window.interval must be at least"},
+		{"unknown hook key", binaryEntry + "    hooks: {token: null}\n", "unknown binary hooks key"},
 	}
 	for _, key := range []string{"stop", "start"} {
 		tests = append(tests, struct{ name, cfg, message string }{key, binaryEntry + "    " + key + ": null\n", "not supported yet"})
@@ -89,6 +103,55 @@ func TestCLIBinaryCommands(t *testing.T) {
 		if _, ok := statuses[0][key]; !ok {
 			t.Fatalf("status --json missing %q: %q", key, output)
 		}
+	}
+}
+
+func TestCLIBinaryRecoverSuppressesHookOutput(t *testing.T) {
+	c := binaryCLI(t, binaryEntry+`
+    unit: {name: tool.service, scope: user}
+    restart: [/usr/bin/true]
+    hooks:
+      ready: [/unused/ready, "{unit}", "{op_id}", "{phase}"]
+`)
+	dir := filepath.Dir(c.config)
+	t.Setenv("PATH", dir+":/usr/bin:/bin")
+	for name, script := range map[string]string{
+		"systemctl": `#!/bin/sh
+[ "$*" = "--user show tool.service -p ActiveState -p MainPID" ] || exit 11
+printf 'MainPID=45\nActiveState=active\n'
+`,
+		"ready": `#!/bin/sh
+[ "$*" = "tool.service 0123456789abcdef rollback" ] || exit 12
+echo private-hook-stdout
+echo private-hook-stderr >&2
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := state.Store{Dir: filepath.Join(dir, "state")}
+	path := filepath.Join(dir, "tool")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\necho v1.0.0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveBinary("tool", &state.BinaryState{
+		InstalledTag: "v1.0.0",
+		Pending: &state.BinaryIntent{
+			OpID: "0123456789abcdef", Op: "follow", Tag: "v1.1.0", Phase: state.BinaryRollingBack,
+			InstallPath: path, RollbackStep: "health",
+			Failure: &state.BinaryFailure{Reason: "health_failed", Step: "9", Name: "ready", Detail: "ready rc 7"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	code, output := c.run("recover", "tool")
+	if code != 1 || !strings.Contains(output, "hook ready: rc 0") || !strings.Contains(output, "health_failed") ||
+		strings.Contains(output, "private-hook-") {
+		t.Fatalf("recover = %d, %q", code, output)
+	}
+	if code, output := c.run("recover", "tool"); code != 0 || output != "recover tool: v1.0.0 idle\n" {
+		t.Fatalf("second recover = %d, %q", code, output)
 	}
 }
 
