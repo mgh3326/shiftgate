@@ -35,6 +35,11 @@ const (
 	checkpointFinalizing      binaryCheckpoint = "finalizing"
 	checkpointStageCreated    binaryCheckpoint = "stage_created"
 	checkpointRestoreRenamed  binaryCheckpoint = "restore_renamed"
+
+	checkpointStopping            binaryCheckpoint = "stopping"
+	checkpointStopped             binaryCheckpoint = "stopped"
+	checkpointBeforeStartReturned binaryCheckpoint = "before_start_returned"
+	checkpointBeforeStartSaved    binaryCheckpoint = "before_start_saved"
 )
 
 type binaryRun struct {
@@ -418,6 +423,11 @@ func (r *binaryRun) install(ctx context.Context, p *state.BinaryIntent) (*Binary
 	if err := r.checkInstallDir(); err != nil {
 		return nil, r.finishFailure(ctx, p, "start_failed", "8", "switch", err)
 	}
+	if r.bin.SplitLifecycle() {
+		if result, err := r.stopForSwitch(ctx, p); result != nil || err != nil {
+			return result, err
+		}
+	}
 	var switched bool
 	if p.Target != "" {
 		switched, err = r.switchLink(ctx, f, p, p.Candidate.SHA256)
@@ -433,6 +443,9 @@ func (r *binaryRun) install(ctx context.Context, p *state.BinaryIntent) (*Binary
 		return r.finishGateRefusal(p)
 	}
 	if err != nil && !switched {
+		if r.bin.SplitLifecycle() {
+			return nil, r.rollbackUnswitched(ctx, p, "switch", err)
+		}
 		return nil, r.finishFailure(ctx, p, "start_failed", "8", "switch", err)
 	}
 	if switched {

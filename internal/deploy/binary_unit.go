@@ -37,7 +37,9 @@ type binaryGateRefusal int
 func (e binaryGateRefusal) Error() string { return fmt.Sprintf("gate rc %d", e) }
 
 func (r *binaryRun) authorizeSwitch(ctx context.Context, p *state.BinaryIntent) error {
-	if p.Phase == state.BinaryStarting {
+	// A unit with stop and start ran the gate before it stopped; the stopped
+	// service must not be asked again.
+	if p.Phase == state.BinaryStarting && !r.bin.SplitLifecycle() {
 		if rc := r.hook(ctx, p, "forward", "gate", r.bin.Hooks.Gate, 0); rc != 0 {
 			return binaryGateRefusal(rc)
 		}
@@ -73,7 +75,8 @@ func (r *binaryRun) startAndVerify(ctx context.Context, p *state.BinaryIntent) e
 	if err := r.restartUnit(ctx, p, "forward"); err != nil {
 		var failure binaryRestartFailure
 		if errors.As(err, &failure) {
-			return r.rollbackUnitAfter(ctx, p, "restart", err)
+			step, _ := r.startStep()
+			return r.rollbackUnitAfter(ctx, p, step, err)
 		}
 		return err
 	}
@@ -93,7 +96,8 @@ func (r *binaryRun) restartUnit(ctx context.Context, p *state.BinaryIntent, phas
 	if p.RestartDone {
 		return nil
 	}
-	if rc := r.hook(ctx, p, phase, "restart", r.bin.Restart, 0); rc != 0 {
+	step, argv := r.startStep()
+	if rc := r.hook(ctx, p, phase, step, argv, 0); rc != 0 {
 		return binaryRestartFailure(rc)
 	}
 	r.checkpoint(checkpointRestartReturned)
@@ -255,24 +259,31 @@ func (r *binaryRun) checkHealthWindow(ctx context.Context, p *state.BinaryIntent
 }
 
 const (
-	unitRestore  = "restore"
-	unitRestart  = "restart"
-	unitPinPID   = "main_pid"
-	unitReady    = "ready"
-	unitCheckPID = "check_pid"
-	unitWindow   = "health"
+	unitStop        = "stop"
+	unitBeforeStart = "before_start"
+	unitStart       = "start"
+	unitRestore     = "restore"
+	unitRestart     = "restart"
+	unitPinPID      = "main_pid"
+	unitReady       = "ready"
+	unitCheckPID    = "check_pid"
+	unitWindow      = "health"
 )
 
 // rollbackUnitAfter starts a rollback of the same operation. FailedStep keeps
 // the forward failure even if recovery must report an intervening failure.
 func (r *binaryRun) rollbackUnitAfter(ctx context.Context, p *state.BinaryIntent, step string, cause error) error {
+	return r.beginUnitRollback(ctx, p, step, r.rollbackEntry(), cause)
+}
+
+func (r *binaryRun) beginUnitRollback(ctx context.Context, p *state.BinaryIntent, step, entry string, cause error) error {
 	p.FailedStep = step
 	p.StagedComplete = false
 	if p.Staged != nil {
 		p.RestoreFrom = &p.Staged.Inode
 	}
-	p.Phase, p.RollbackStep = state.BinaryRollingBack, unitRestore
-	p.RestartDone = false
+	p.Phase, p.RollbackStep = state.BinaryRollingBack, entry
+	p.RestartDone, p.BeforeStartDone = false, 0
 	r.logf("%s: %s failed: %v", r.bin.Name, step, cause)
 	if err := r.saveIntent(p); err != nil {
 		return err
@@ -297,7 +308,12 @@ func (r *binaryRun) resumeUnitRollback(ctx context.Context, p *state.BinaryInten
 				return r.recoveryError("saved rollback step health requires hooks.health")
 			}
 		}
-		if replay && step != unitRestore {
+		if wantsSplit := step == unitStop || step == unitBeforeStart || step == unitStart; (wantsSplit && !r.bin.SplitLifecycle()) ||
+			(step == unitRestart && r.bin.SplitLifecycle()) {
+			return r.recoveryError("saved rollback step %s does not match the configured stop and start or restart", step)
+		}
+		// Stop and restore check their own state, so a replay needs no rewind.
+		if replay && step != unitRestore && step != unitStop {
 			if _, err := r.rewindUnitRollback(ctx, p); err != nil {
 				return err
 			}
@@ -308,28 +324,58 @@ func (r *binaryRun) resumeUnitRollback(ctx context.Context, p *state.BinaryInten
 		var err error
 		failed := "rollback_health"
 		switch step {
+		case unitStop:
+			next, failed = unitRestore, "rollback_stop"
+			if err = ctx.Err(); err != nil {
+				break
+			}
+			var status binaryUnitStatus
+			if status, err = r.readUnit(ctx); err == nil && status.running() {
+				err = r.stopUnit(ctx, p, "rollback")
+			}
 		case unitRestore:
 			next, failed = unitRestart, "rollback_restore"
+			if r.bin.SplitLifecycle() {
+				next = unitBeforeStart
+			}
 			if err = ctx.Err(); err == nil {
 				err = r.restorePrevious(ctx, p)
 			}
 			if err == nil {
 				err = ctx.Err()
 			}
-		case unitRestart:
-			next, failed = unitPinPID, "rollback_restart"
+		case unitBeforeStart:
+			next, failed = unitStart, "rollback_before_start"
+			if err = ctx.Err(); err == nil {
+				err = r.runBeforeStart(ctx, p, "rollback")
+				var hookFailure binaryBeforeStartFailure
+				if err != nil && !errors.As(err, &hookFailure) {
+					return err // The hook returned 0, but its journal write failed.
+				}
+			}
+		case unitRestart, unitStart:
+			next, failed = unitPinPID, "rollback_"+step
 			if p.RestartDone {
 				break
 			}
-			if err = ctx.Err(); err == nil {
-				err = r.restartUnit(ctx, p, "rollback")
-				var restartFailure binaryRestartFailure
-				if err != nil && !errors.As(err, &restartFailure) {
-					return err // The restart happened, but its journal write failed.
+			if err = ctx.Err(); err != nil {
+				break
+			}
+			if step == unitStart {
+				// An active unit needs no start: a failed stop left it
+				// running, or an earlier attempt already started it.
+				var status binaryUnitStatus
+				if status, err = r.readUnit(ctx); err != nil || status.activeState == "active" {
+					break
 				}
-				if err == nil {
-					err = ctx.Err()
-				}
+			}
+			err = r.restartUnit(ctx, p, "rollback")
+			var restartFailure binaryRestartFailure
+			if err != nil && !errors.As(err, &restartFailure) {
+				return err // The start happened, but its journal write failed.
+			}
+			if err == nil {
+				err = ctx.Err()
 			}
 		case unitPinPID:
 			next = unitReady
@@ -377,7 +423,14 @@ func (r *binaryRun) resumeUnitRollback(ctx context.Context, p *state.BinaryInten
 }
 
 func unitForwardFailure(failedStep string) (reason, step string) {
-	if failedStep == "restart" || failedStep == "switch" {
+	switch failedStep {
+	case unitStop:
+		return "stop_failed", "8"
+	case unitBeforeStart:
+		return "before_start_failed", "8"
+	case "interrupted":
+		return "interrupted", "8"
+	case unitRestart, unitStart, "switch":
 		return "start_failed", "8"
 	}
 	return "health_failed", "9"
@@ -466,7 +519,7 @@ func (r *binaryRun) rewindUnitRollback(ctx context.Context, p *state.BinaryInten
 	if matches && linkMatches {
 		return false, nil
 	}
-	p.RollbackStep, p.RestartDone, p.RollbackPID = unitRestore, false, 0
+	p.RollbackStep, p.RestartDone, p.RollbackPID, p.BeforeStartDone = r.rollbackEntry(), false, 0, 0
 	if err := r.saveIntent(p); err != nil {
 		return false, err
 	}

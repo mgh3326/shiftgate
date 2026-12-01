@@ -27,6 +27,8 @@ type Binary struct {
 	Timeout       *Duration           `yaml:"timeout"`
 	Unit          *BinaryUnit         `yaml:"unit"`
 	Restart       []string            `yaml:"restart"`
+	Stop          []string            `yaml:"stop"`
+	Start         []string            `yaml:"start"`
 	Hooks         BinaryHooks         `yaml:"hooks"`
 	HealthWindow  *BinaryHealthWindow `yaml:"health_window"`
 }
@@ -140,12 +142,18 @@ type BinaryUnit struct {
 }
 
 type BinaryHooks struct {
-	Preflight  [][]string `yaml:"preflight"`
-	Gate       []string   `yaml:"gate"`
-	Ready      []string   `yaml:"ready"`
-	Health     []string   `yaml:"health"`
-	AfterReady []string   `yaml:"after_ready"`
+	Preflight   [][]string `yaml:"preflight"`
+	Gate        []string   `yaml:"gate"`
+	BeforeStart [][]string `yaml:"before_start"`
+	Ready       []string   `yaml:"ready"`
+	Health      []string   `yaml:"health"`
+	AfterReady  []string   `yaml:"after_ready"`
 }
+
+// SplitLifecycle reports whether the unit is stopped and started by two
+// commands (with hooks.before_start between them) instead of one restart.
+// Validation makes stop and start come together.
+func (b *Binary) SplitLifecycle() bool { return b.Stop != nil }
 
 type BinaryHealthWindow struct {
 	Duration Duration `yaml:"duration"`
@@ -217,6 +225,11 @@ func validateBinaryKey(name string, value *yaml.Node) error {
 	switch name {
 	case "name", "record", "github", "asset", "require_status", "recheck", "version", "keep", "timeout", "restart":
 		return nil
+	case "stop", "start":
+		if isNullNode(value) {
+			return fmt.Errorf("line %d: %s is not supported yet as null; give an argv", value.Line, name)
+		}
+		return nil
 	case "<<":
 		var fields map[string]yaml.Node
 		if err := value.Decode(&fields); err != nil {
@@ -267,17 +280,24 @@ func validateBinaryKey(name string, value *yaml.Node) error {
 	case "unit":
 		return binaryMapping(value, "unit", "", "name", "scope")
 	case "hooks":
-		return binaryMapping(value, "hooks", "before_start", "preflight", "gate", "ready", "health", "after_ready")
+		return binaryMapping(value, "hooks", "before_start", "preflight", "gate", "before_start", "ready", "health", "after_ready")
 	case "health_window":
 		return binaryMapping(value, "health_window", "", "duration", "interval")
-	case "stop", "start":
-		return fmt.Errorf("line %d: %s is not supported yet", value.Line, name)
 	default:
 		return fmt.Errorf("line %d: unknown binary key %q", value.Line, name)
 	}
 }
 
-func binaryMapping(n *yaml.Node, section, unsupported string, allowed ...string) error {
+func isNullNode(n *yaml.Node) bool {
+	for n.Kind == yaml.AliasNode {
+		n = n.Alias
+	}
+	return n.Kind == yaml.ScalarNode && n.Tag == "!!null"
+}
+
+// binaryMapping checks the keys of a mapping. A key named by noNull is
+// allowed, but an explicit null for it is not supported yet.
+func binaryMapping(n *yaml.Node, section, noNull string, allowed ...string) error {
 	for n.Kind == yaml.AliasNode {
 		n = n.Alias
 	}
@@ -286,8 +306,8 @@ func binaryMapping(n *yaml.Node, section, unsupported string, allowed ...string)
 	}
 	for i := 0; i < len(n.Content); i += 2 {
 		key := n.Content[i]
-		if unsupported != "" && key.Value == unsupported {
-			return fmt.Errorf("line %d: %s.%s is not supported yet", key.Line, section, key.Value)
+		if noNull != "" && key.Value == noNull && isNullNode(n.Content[i+1]) {
+			return fmt.Errorf("line %d: %s.%s is not supported yet as null; give a list of argv", key.Line, section, key.Value)
 		}
 		if !slices.Contains(allowed, key.Value) {
 			return fmt.Errorf("line %d: unknown binary %s key %q", key.Line, section, key.Value)
@@ -356,18 +376,27 @@ func (b *Binary) validate(bad func(string, ...any)) {
 var binaryPlaceholderRE = regexp.MustCompile(`\{[a-zA-Z_][a-zA-Z_0-9]*\}`)
 
 func (b *Binary) validateLifecycle(where string, bad func(string, ...any)) {
+	if (b.Stop == nil) != (b.Start == nil) {
+		bad("%s: stop and start come together", where)
+	}
+	if b.Restart != nil && (b.Stop != nil || b.Start != nil) {
+		bad("%s: stop and start exclude restart", where)
+	}
+	if b.Hooks.BeforeStart != nil && b.Stop == nil {
+		bad("%s: hooks.before_start requires stop and start", where)
+	}
 	if u := b.Unit; u != nil {
 		if u.Name == "" || strings.HasPrefix(u.Name, "-") || strings.ContainsAny(u.Name, " \t\r\n/\x00") {
 			bad("%s: unit.name must name a systemd unit", where)
 		}
-		if b.Restart == nil {
-			bad("%s: unit requires restart", where)
+		if b.Restart == nil && b.Stop == nil && b.Start == nil {
+			bad("%s: unit requires restart, or stop and start", where)
 		}
 		if u.Scope != "user" && u.Scope != "system" {
 			bad("%s: unit.scope must be user or system", where)
 		}
-	} else if b.Restart != nil || b.Hooks.Ready != nil || b.Hooks.Health != nil || b.Hooks.AfterReady != nil {
-		bad("%s: restart, hooks.ready, hooks.health and hooks.after_ready require unit", where)
+	} else if b.Restart != nil || b.Stop != nil || b.Start != nil || b.Hooks.Ready != nil || b.Hooks.Health != nil || b.Hooks.AfterReady != nil {
+		bad("%s: restart, stop, start, hooks.ready, hooks.health and hooks.after_ready require unit", where)
 	}
 	if b.Hooks.Health != nil && b.HealthWindow == nil {
 		bad("%s: health requires health_window", where)
@@ -397,11 +426,16 @@ func (b *Binary) validateLifecycle(where string, bad func(string, ...any)) {
 	for i, argv := range b.Hooks.Preflight {
 		check(fmt.Sprintf("hooks.preflight[%d]", i), argv, "")
 	}
+	for i, argv := range b.Hooks.BeforeStart {
+		check(fmt.Sprintf("hooks.before_start[%d]", i), argv, "")
+	}
 	for _, cmd := range []struct {
 		name, extra string
 		argv        []string
 	}{
 		{"restart", "", b.Restart},
+		{"stop", "", b.Stop},
+		{"start", "", b.Start},
 		{"hooks.gate", "", b.Hooks.Gate},
 		{"hooks.ready", "{unit}", b.Hooks.Ready},
 		{"hooks.after_ready", "", b.Hooks.AfterReady},

@@ -126,7 +126,7 @@ func (r *binaryRun) recoverBinary(ctx context.Context) (*BinaryResult, error) {
 			return nil, r.recoverUnitAfterSwitch(ctx, p)
 		}
 		if (p.Previous == nil && sum == "") || (p.Previous != nil && sum == p.Previous.SHA256) {
-			return nil, r.finishFailure(ctx, p, "interrupted", "8", "switch", errors.New("switch interrupted"))
+			return nil, r.recoverUnswitched(ctx, p)
 		}
 		if sum != p.Candidate.SHA256 {
 			return nil, r.recoveryError("installed file matches neither side of the switch")
@@ -190,9 +190,20 @@ func (r *binaryRun) recoverSymlinkSwitch(ctx context.Context, p *state.BinaryInt
 		}
 	}
 	if previous || (p.Previous == nil && name == "") {
-		return r.finishFailure(ctx, p, "interrupted", "8", "switch", errors.New("switch interrupted"))
+		return r.recoverUnswitched(ctx, p)
 	}
 	return r.recoveryError("installed link matches neither side of the switch")
+}
+
+// recoverUnswitched ends an interrupted attempt that switched nothing. If the
+// unit may have been stopped, the unchanged build is started and verified
+// first; exit 3 keeps the intent when that fails.
+func (r *binaryRun) recoverUnswitched(ctx context.Context, p *state.BinaryIntent) error {
+	cause := errors.New("switch interrupted")
+	if p.Stop != "" {
+		return r.rollbackUnswitched(ctx, p, "interrupted", cause)
+	}
+	return r.finishFailure(ctx, p, "interrupted", "8", "switch", cause)
 }
 
 func (r *binaryRun) recoverUnitAfterSwitch(ctx context.Context, p *state.BinaryIntent) error {
@@ -202,7 +213,7 @@ func (r *binaryRun) recoverUnitAfterSwitch(ctx context.Context, p *state.BinaryI
 		case p.Phase == state.BinaryVerifying:
 			step = "verifying"
 		case p.SwitchComplete:
-			step = "restart"
+			step, _ = r.startStep()
 		default:
 			step = "switch"
 		}
