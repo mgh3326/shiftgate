@@ -334,7 +334,7 @@ sudo install -d -m 0755 /etc/shiftgate/follow
 printf 'TAG=main\n' | sudo tee /etc/shiftgate/follow/web.env >/dev/null
 sudo chmod 0640 /etc/shiftgate/follow/web.env
 sudo systemctl daemon-reload
-sudo systemctl enable --now shiftgate-follow@web.timer
+sudo systemctl enable --now shiftgate-follow@web.timer shiftgate-check.timer shiftgate-prune.timer
 ```
 
 `/etc/shiftgate/follow/web.env`는 `TAG=<tag>` 한 줄만 둡니다. 예시 알림
