@@ -25,6 +25,9 @@ case "$1 $2" in
   'doc get')
     key=${3:?}
     printf 'get:%s\n' "$key" >> "$calls"
+    if [[ ${FAKE_DELAY_KEY:-} == "$key" ]]; then
+      sleep 1
+    fi
     if [[ -n ${FAKE_LOOKUP_ERROR:-} ]]; then
       printf '%s\n' "$FAKE_LOOKUP_ERROR" >&2
       exit 1
@@ -146,6 +149,7 @@ cat > "$tmp/payload-t1.json" <<'JSON'
 {"deployed_at":"2026-12-01T10:53:22Z","service":"web","record":"second deployment"}
 JSON
 printf '%s\n' 'occupied at T' > "$FAKE_STORE/deploy_web_20261201T105321Z"
+export FAKE_DELAY_KEY="$next"
 run_file() {
   bash "$root/hk-record.sh" < "$1" > "$2.stdout" 2> "$2.stderr"
 }
@@ -166,6 +170,7 @@ fi
 [[ $(grep -c '^put:' "$FAKE_CALLS") -eq 2 ]]
 [[ -f "$FAKE_STORE/deploy_web_20261201T105321Z" ]]
 [[ $(find "$FAKE_STORE" -type f | wc -l) -eq 3 ]]
+unset FAKE_DELAY_KEY
 
 lock_file=$SHIFTGATE_RECORD_LOCK_DIR/shiftgate-record-web.lock
 flock -x "$lock_file" sleep 60 &
