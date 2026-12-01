@@ -763,7 +763,7 @@ func TestRenderWaitsUntilBackendAppears(t *testing.T) {
 
 func TestRenderWaitsForWorkerPIDChange(t *testing.T) {
 	h := newHarness(t)
-	router := &renderWaitRouter{base: h.gate.Router, showAfter: 1, changeAtPoll: 3}
+	router := &renderWaitRouter{base: h.gate.Router, showAfter: 1, reportReady: true, changeAtPoll: 3}
 	h.gate.Router = router
 	if _, err := h.gate.Render(context.Background(), deploy.RenderOptions{}); err != nil {
 		t.Fatalf("render after worker pid changed: %v", err)
@@ -780,7 +780,7 @@ func TestRenderTimesOutWhileOldWorkerAlreadyHasBackends(t *testing.T) {
 	h := newHarness(t)
 	wait := config.Duration(time.Second)
 	h.cfg.HAProxy.ReloadWait = &wait
-	router := &renderWaitRouter{base: h.gate.Router, showAfter: 1}
+	router := &renderWaitRouter{base: h.gate.Router, showAfter: 1, reportReady: true}
 	h.gate.Router = router
 	_, err := h.gate.Render(context.Background(), deploy.RenderOptions{})
 	want := "render: reloaded, but HAProxy still answers from the old worker (pid 4242) after 1s"
@@ -796,7 +796,7 @@ func TestRenderAcceptsBackendWhenOldPIDIsUnknown(t *testing.T) {
 	h := newHarness(t)
 	wait := config.Duration(time.Second)
 	h.cfg.HAProxy.ReloadWait = &wait
-	router := &renderWaitRouter{base: h.gate.Router, showAfter: 1, failInitialInfo: true, postReloadUptime: 0}
+	router := &renderWaitRouter{base: h.gate.Router, showAfter: 1, reportReady: true, failInitialInfo: true, postReloadUptime: 0}
 	h.gate.Router = router
 	if _, err := h.gate.Render(context.Background(), deploy.RenderOptions{}); err != nil {
 		t.Fatalf("render with unknown old pid and present backends: %v", err)
@@ -810,7 +810,7 @@ func TestRenderRejectsOldWorkerWhenPIDIsUnknown(t *testing.T) {
 	h := newHarness(t)
 	wait := config.Duration(time.Second)
 	h.cfg.HAProxy.ReloadWait = &wait
-	router := &renderWaitRouter{base: h.gate.Router, showAfter: 1, failInitialInfo: true, postReloadUptime: 3600}
+	router := &renderWaitRouter{base: h.gate.Router, showAfter: 1, reportReady: true, failInitialInfo: true, postReloadUptime: 3600}
 	h.gate.Router = router
 	_, err := h.gate.Render(context.Background(), deploy.RenderOptions{})
 	want := "render: reloaded, but could not confirm a new HAProxy worker after 1s"

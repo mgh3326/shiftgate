@@ -50,6 +50,7 @@ type fakeDocker struct {
 type renderWaitRouter struct {
 	base             haproxy.Router
 	showAfter        int
+	reportReady      bool
 	changeAtPoll     int
 	failInitialInfo  bool
 	postReloadUptime int64
@@ -85,6 +86,9 @@ func (r *renderWaitRouter) Servers(ctx context.Context, backend string) (map[str
 	r.mu.Unlock()
 	if r.showAfter == 0 || calls < r.showAfter {
 		return nil, fmt.Errorf("Can't find backend %s", backend)
+	}
+	if r.reportReady {
+		return map[string]haproxy.ServerState{"blue": {}, "green": {}}, nil
 	}
 	return r.base.Servers(ctx, backend)
 }
