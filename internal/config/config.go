@@ -310,6 +310,7 @@ func (f *File) readFollowStatusKeys(doc *yaml.Node) error {
 			Follow struct {
 				GitHub        yaml.Node `yaml:"github"`
 				RequireStatus yaml.Node `yaml:"require_status"`
+				Recheck       yaml.Node `yaml:"recheck"`
 			} `yaml:"follow"`
 		} `yaml:"services"`
 	}
@@ -318,7 +319,7 @@ func (f *File) readFollowStatusKeys(doc *yaml.Node) error {
 	}
 	for i, service := range keys.Services {
 		if follow := f.Services[i].Follow; follow != nil {
-			follow.statusKeysPresent = !service.Follow.GitHub.IsZero() || !service.Follow.RequireStatus.IsZero()
+			follow.statusKeysPresent = !service.Follow.GitHub.IsZero() || !service.Follow.RequireStatus.IsZero() || !service.Follow.Recheck.IsZero()
 		}
 	}
 	return nil

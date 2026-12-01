@@ -100,6 +100,9 @@ func TestCLIFollowHookRejectsIncompleteStatusGate(t *testing.T) {
 	for _, status := range []string{
 		"github: ''",
 		"require_status: null",
+		"recheck: 30s",
+		"recheck: 5m",
+		"recheck: null",
 		"github: '', require_status: null",
 		"<<: {github: '', require_status: null}",
 	} {
