@@ -445,7 +445,12 @@ func TestBinaryRecordRetry(t *testing.T) {
 	}
 	f.follow(0, FollowDeployed, "")
 	f.assertInstalled(f.latest)
-	path := filepath.Join(f.gate.recordDir("tool"), f.state().LastOp.OpID+".json")
+	dir := f.gate.recordDir("tool")
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), f.state().LastOp.OpID+".") {
+		t.Fatalf("kept binary record files = %v, %v", entries, err)
+	}
+	path := filepath.Join(dir, entries[0].Name())
 	saved := f.read(path)
 	f.assertRecord(saved, "success", f.latest, nil)
 	f.write(f.ready, "", 0o600)
