@@ -74,7 +74,7 @@ binaries:
     unit: {name: mergewake.service, scope: user}     # scope user|system; ActiveState and MainPID via systemctl show
     restart: ["/usr/bin/systemctl", "--user", "restart", "mergewake"]
     hooks:
-      ready: ["/home/opc/.local/bin/mergewake-health", "--ready", "{pid}"]  # M8: active within 10 s, MainPID argv is the daemon within 15 s
+      ready: ["/home/opc/.local/bin/mergewake-health", "--ready", "{unit}"]  # M8: polls ActiveState and the current MainPID itself (active within 10 s, MainPID argv is the daemon within 15 s)
       health: ["/home/opc/.local/bin/mergewake-health", "{pid}"]            # M9, every interval
     health_window: {duration: 3m, interval: 5s}
     timeout: 15m
@@ -97,23 +97,23 @@ binaries:
       before_start: [["/home/opc/panewire-hub/bin/predeploy-dump.sh", "{tag}"]]  # H5: dump and inbox copy, both or fail
       ready: ["/usr/local/bin/panewire", "hub", "ready", "--timeout", "3m"]    # H8 six in a row, H9 nodes back
       health: ["/usr/bin/curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:9377/healthz"]
-      after_success: ["/home/opc/panewire-hub/bin/postdeploy-errors.sh", "{tag}"]  # H10: the hook stores the count itself
+      after_ready: ["/home/opc/panewire-hub/bin/postdeploy-errors.sh", "{tag}"]  # H10: runs right after ready (the H9 gate); waits 20 s, stores the count itself
     health_window: {duration: 2m, interval: 5s}
     timeout: 45m
 ```
 
 Hooks are argv, run directly (no shell). Placeholders: `{candidate}` (the
 downloaded file), `{path}` (the installed path), `{tag}`, `{previous_tag}`,
-`{sha8}`/`{sha12}` (tag commit), and `{pid}` (the unit's MainPID) for `ready` and `health`.
+`{sha8}`/`{sha12}` (tag commit), `{unit}` (the unit name) for `ready`, and `{pid}` for `health`: the MainPID shiftgate reads once `ready` has passed and then pins for the window.
 
 | hook | step | rc 0 | rc 3 | other rc |
 |---|---|---|---|---|
 | `preflight` (list) | 5 | next | — | the candidate is bad: hold |
-| `gate` | 6 | go | wait (no change; next tick) | not now (no change, no hold; exit 1, one notice) |
+| `gate` | 6 (early) and 8 (authoritative, under the host lock, right before stop) | go | wait (no change; next tick) | not now (no change, no hold; exit 1, one notice) |
 | `before_start` (list) | 8 | next | — | treated as a failed start: rollback (10) |
 | `ready` | 9, and again in 10 | next | — | unhealthy: rollback (10) |
+| `after_ready` | 9, right after `ready` | — | — | logged in `swaps.log` warnings; never rolls back |
 | `health` | 9, every interval, and again in 10 | pass | — | unhealthy: rollback (10) |
-| `after_success` | 11c | — | — | logged in `swaps.log` warnings; never rolls back |
 
 Validation refuses (exit 78): no layout or both; `stop` without `start`; both
 `restart` and `stop`; `ready`/`health` without `unit`; a relative argv[0]; any
@@ -125,7 +125,7 @@ shiftgate does not print hook output, only the hook name and rc.
 **Record.** Each attempt from step 4 on gives the `record` hook of PR #14 one
 deploy-record/v0 with the same 15 keys: `service` = name; `target` = `record.target`;
 `head_sha` = the tag commit (`.sha` of the status call); `deployed_ref` =
-`<asset>@sha256:<sum>`; `previous_ref` = the previous tag's commit; `release` =
+`<asset>@sha256:<sum>`; `previous_ref` = `<previous asset>@sha256:<previous sum>` (M12; both are kept in state with `installed_tag`); `release` =
 the tag; `source` = `shiftgate <op> op <op_id>`; `result`, `failed_step`,
 `failed_step_name` from table 2; `job_id`, `approval_ref` null; `included_prs` `[]`.
 
@@ -146,12 +146,20 @@ The intent (`pending: {op_id, tag, phase, previous, rollback_step}`) is written
 to `state.json` (atomic write, fsync) before the first side effect and updated
 at each phase. Every crash therefore leaves a phase for `recover`.
 
-**Locks.** Step 0 takes the binary's lock. Steps 7-11 also hold the host lock
-of the config's `state_dir` exclusively (M7). So two binaries of one owner
-never deploy at once, and on a host where the binary is shiftgate itself, no
-container deploy, render or prune runs meanwhile (S2). Containers and binaries
-under different `state_dir`s (root's and opc's on oci) do not share a lock:
-nothing in the mergewake daemon or the hub depends on a container flip.
+**Locks.** Step 0 takes the binary's lock. From step 6 on, the run also holds
+the host lock of the config's `state_dir` exclusively (M7). So two binaries of
+one owner never deploy at once. On a host where the binary is shiftgate itself,
+no container deploy, render or prune runs meanwhile (S2). Containers and
+binaries under different `state_dir`s (root's and opc's on oci) do not share a
+lock: nothing in the mergewake daemon or the hub depends on a container flip.
+
+**Replay.** Every action from step 7 on is idempotent and checked before it is
+taken. The previous binary is kept by **copy** (`<path>.prev-<tag>`, or the old
+symlink target), never moved. A restore writes `<path>.new` from that copy and
+renames it over `<path>`. Before any switch or restore, shiftgate compares the
+installed file's sha256 (or the link's target) with the one the step wants; if
+it is already there, the action is skipped. A crash at any point therefore
+leaves a phase that `recover` can repeat safely.
 
 | # | step | side effects so far | on failure: undone | exit | hold? | record | notice |
 |---|---|---|---|---|---|---|---|
@@ -161,15 +169,19 @@ nothing in the mergewake daemon or the hub depends on a container flip.
 | 3 | download to `state_dir/<bin>/dl/<tag>`; verify against `SHA256SUMS` (M2, H1) | a file in state_dir | file removed | 1 | no (host-side; retried next tick) | no | OnFailure |
 | 4 | `version` prints the tag (M3, H1) | the same | file removed | 1 | **yes** `bad_version` | failure | OnFailure |
 | 5 | `preflight` hooks (H2) | the same | file removed | 1 | **yes** `preflight_failed` | failure | OnFailure |
-| 6 | `gate` hook (H3, H4) | the same | file kept for the next tick | 0 (`waiting gate`) on 3; 1 on other | no | no | only on rc other than 0/3 |
-| 7 | host lock; intent `phase: installing`; keep previous (M5, H11); place the candidate (file: `<path>.new` in the same directory, chmod, `restorecon`, label check (H6), rename over `<path>` (M6); symlink: install `<dir>/<name>`, label, nothing switched); re-hash the placed file (M2) | previous kept; new file placed | file: rename previous back; symlink: remove the new file | 1; **3** if the undo fails (intent kept, `rollback_step: install_undo`) | **yes** `install_failed` | failure | OnFailure |
-| 8 | intent `phase: starting`; `stop` (when set); `before_start` hooks (H5); switch the symlink; `start` — or `restart` | **service restarted on the new binary** | on success: step 9. On failure: step 10, which sets exit, hold, record and notice | from 10 | from 10 | from 10 | from 10 |
-| 9 | intent `phase: verifying`; `ready` hook once (M8, H8, H9); then the window: the unit stays `active` with one MainPID (core) and `health` passes every interval (M9, H8) | the same | on success: step 11. On failure: step 10 | from 10 | from 10 | from 10 | from 10 |
-| 10 | intent `phase: rolling_back`, `rollback_step` updated before each action: put the previous binary back (rename / symlink), `stop`+`start` or `restart`, then `ready` and the window on it (M10, H11) | previous restored | — | 1 | **yes** `health_failed` or `start_failed` | failure, `failed_step` = the step of 8/9 that failed | OnFailure (one) |
+| 6 | host lock; early `gate` (H3, H4), to avoid staging while busy | the same | file kept for the next tick | 0 (`waiting gate`) on 3; 1 on other | no | no | only on rc other than 0/3 |
+| 7 | intent `phase: staging`; copy the previous binary to its kept name (M5, H11); stage the candidate without switching anything (file: `<path>.new` in the same directory, chmod, SELinux context of the final path (H6); symlink: `<dir>/<name>`, context); re-hash the staged file (M2) | kept copy; staged file | staged file removed; intent cleared | 1 | **yes** `stage_failed` | failure | OnFailure |
+| 8 | intent `phase: starting`; authoritative `gate` (rc 3 or other → remove the staged file, clear the intent, exit as in 6: nothing was switched); `stop` (when set); `before_start` hooks (H5); switch (rename `<path>.new` over `<path>` (M6), or switch the symlink); verify the final path's context (H6); `start` — or `restart` | **service restarted on the new binary** | on success: step 9. On failure after the switch: step 10. On failure before it: `start` the unchanged service if it was stopped, then as 10 | from 10 | from 10 | from 10 | from 10 |
+| 9 | intent `phase: verifying`; `ready` once (M8, H8, H9); read and pin the MainPID; `after_ready` (H10); the window: the unit stays `active` with the pinned MainPID (core) and `health {pid}` passes every interval (M9, H8) | the same | on success: step 11. On failure: step 10 | from 10 | from 10 | from 10 | from 10 |
+| 10 | intent `phase: rolling_back`, `rollback_step` updated before each action: restore the previous binary from its kept copy (or switch the symlink back), `stop`+`start` or `restart`, then `ready` and the window on it (M10, H11) | previous restored | — | 1 | **yes** `health_failed` or `start_failed` | failure, `failed_step` = the step of 8/9 that failed | OnFailure (one) |
 | 10b | in 10, the previous fails `ready` or the window (M11) | both tried | nothing more; no loop; intent kept | 3 | yes | failure, `failed_step: rollback_health` | OnFailure (one) |
-| 10c | in 10, putting the previous back, or its stop/start/restart, fails | partial | nothing more; intent kept with the failed `rollback_step` | 3 | yes | failure, `failed_step: rollback_<restore\|stop\|start\|restart>` | OnFailure (one) |
-| 11 | success. (a) one atomic state write: `installed_tag` set, intent `phase: finalizing`. (b) `record` hook (failure logged, never changes the result, PR #14). (c) `after_success` hook. (d) clear the intent. (e) prune kept files beyond `keep` (errors logged only) | done | — | 0 (`deployed`) | no | success (M12, H12) | none (M13) |
-| R | `recover <bin>` with an intent: `installing` → undo as in 7, hold `interrupted`, exit 1 (or 3 if the undo fails); `starting`/`verifying` → step 10; `rolling_back` → repeat step 10 from `rollback_step`; `finalizing` → run 11b-e and exit 0 | — | — | as the step it runs | as that step | yes | as that step |
+| 10c | in 10, restoring the previous, or its stop/start/restart, fails | partial | nothing more; intent kept with the failed `rollback_step` | 3 | yes | failure, `failed_step: rollback_<restore\|stop\|start\|restart>` | OnFailure (one) |
+| 11 | success. (a) one atomic state write: `installed_tag`, its asset and sum, intent `phase: finalizing` holding the complete record payload (with `deployed_at` and `source`). (b) `record` hook with that saved payload (failure logged, never changes the result, PR #14). (c) clear the intent. (d) prune kept files beyond `keep` (errors logged only) | done | — | 0 (`deployed`) | no | success (M12, H12) | none (M13) |
+| R | `recover <bin>` with an intent: `staging` → remove the staged file, clear, hold `interrupted`, exit 1; `starting` before the switch → as `staging` after starting a stopped service; `starting` after the switch, or `verifying` → step 10; `rolling_back` → repeat step 10 from `rollback_step` (each action checked first, see Replay); `finalizing` → run 11b-d with the **saved** payload, exit 0 | — | — | as the step it runs | as that step | yes | as that step |
+
+A replayed record is byte-identical to the first one. A record hook must
+therefore treat an existing key whose body equals the payload as success; that
+is part of hk 7721's rollout check for `examples/record/hk-record.sh`.
 
 Exit 1 means: **the previous binary is what runs**. Exit 3 means a person must
 look: `shiftgate status <bin>` names the phase and the failed rollback step,
@@ -190,7 +202,7 @@ command, run by shiftgate at the named step; shiftgate judges only its rc.
 | M5, H11 | previous binary kept for rollback | 7 | core (`keep`) | all |
 | M6 | atomic install; touch only the binary (never the wrapper, config or state) | 7 | core (`layout`; the wrapper is outside `file:`) | all |
 | M7 | one deploy at a time; a person's hold stops it | 0, 1, 7-11 | core (binary lock; the `state_dir` host lock in 7-11; `hold`) | all |
-| M8 | the restart reaches the new process: active within 10 s, MainPID argv is the daemon within 15 s | 9, and 10 for the previous | hook (`ready`: `mergewake-health --ready {pid}`) | mergewake |
+| M8 | the restart reaches the new process: active within 10 s, MainPID argv is the daemon within 15 s | 9, and 10 for the previous | hook (`ready`: `mergewake-health --ready {unit}`; it polls the unit itself); core then pins the MainPID | mergewake |
 | M9 | 3-minute health window: same MainPID, no ERROR rows from the new PID, one `hk change sync run` with `errors:0` | 9, and 10 | hook (`health`: `mergewake-health {pid}`, a script mergewake-design ships); same MainPID and window length core | mergewake |
 | M10, H11 | unhealthy → automatic rollback | 10 | core | all |
 | M11 | a failing rollback is a person's job; no loop | 10b | core (exit 3, hold, one notice) | all |
@@ -201,11 +213,11 @@ command, run by shiftgate at the named step; shiftgate judges only its rc.
 | H3 | no node mid-landing a hub spawn | 6 | hook (`gate`: `panewire hub restart-gate`, panewire hk 7700) | hub |
 | H4 | no live reviewer job loses its result | 6 | hook (the same `gate`) | hub |
 | H5 | a non-empty MySQL dump, and a copy of `var/hub-inbox.sqlite3` when it exists, after stop and before start | 8 | hook (`before_start`: panewire's `bin/predeploy-dump.sh {tag}`, panewire hk 7728; it fails unless both are made) | hub |
-| H6 | the placed file has the SELinux type the policy expects for its path (`bin_t` under `/usr/local/bin`, `home_bin_t` under `~/.local/bin`) | 7 | core: when SELinux is enabled, `restorecon`, then compare the file's type with `matchpathcon`'s; a mismatch is `install_failed` | all on oci |
+| H6 | the installed file has the SELinux context the policy sets for its **final** path (`bin_t` under `/usr/local/bin`, `home_bin_t` under `~/.local/bin`) | 7, 8 | core: when SELinux is enabled, read `matchpathcon <final path>`, `chcon` the staged file to that context (rename keeps the inode's label), and after the switch verify the final path with `matchpathcon -V`; a mismatch is a failed start (10) | all on oci |
 | H7 | migrations apply once, at start, additive | 8 | not shiftgate's: the hub does it; a non-additive one is held by its design session (`hold`) | hub |
 | H8 | `is-active` and `/healthz` for 6 checks 5 s apart within 2 min | 9 | hook (`ready`: `panewire hub ready`, panewire hk 7728); then `health` = `/healthz` only, every interval; `is-active` core | hub |
 | H9 | placement ADMITTED with the expected hosts back within 3 min | 9 | hook (`ready`, the same command) | hub |
-| H10 | ERROR line count recorded 20 s after the gate | 11c | hook (`after_success`: panewire's `postdeploy-errors.sh {tag}`, which waits 20 s and stores the count where panewire reads it); its rc is only logged | hub |
+| H10 | ERROR line count recorded 20 s after the H9 gate | 9 | hook (`after_ready`: panewire's `postdeploy-errors.sh {tag}`, run right after `ready`, before the window and the record; it waits 20 s and stores the count where panewire reads it); its rc is only logged | hub |
 | S1 | a new shiftgate binary renders byte-identical HAProxy config and reads the same state as the running one, with no op pending | 5 | hook (`preflight`: `examples/self/preflight.sh {candidate}`, the check run by hand on 2026-12-01 for v0.3.0 and v0.4.0) | shiftgate |
 | S2 | the running process is never the one being replaced mid-flip | 0 | core: the self-follow takes the host lock, so no deploy, render or prune of any service runs meanwhile | shiftgate |
 | S3 | on the pi, the trading host, self-follow is enabled only with auto_trader-design's agreement, and that lane can hold it | — | process (hk 7701) | shiftgate |
@@ -221,7 +233,7 @@ table 2 and table 6 in its brief.
   Tracer: shiftgate's own binary into a temp `file:` layout in tests, with a
   fake GitHub web and API server. Grade A+, T3.
 - **7697b: restart, health window, automatic rollback, `preflight` and `gate` hooks.**
-  Steps 5, 6, 8-10c, the `ready` and `after_success` hooks, and `recover` for phases after 7. (The host lock of step 7 is slice a's.) Tracer: a fake unit command in tests; then mergewake (hk 7698). Grade A+, T3.
+  Steps 5, 6, 8-10c, the `gate` re-check, the `ready` and `after_ready` hooks, and `recover` for phases after 7. (The host lock of step 7 is slice a's.) Tracer: a fake unit command in tests; then mergewake (hk 7698). Grade A+, T3.
 - **7697c: `symlink` layout, `stop`/`start` split, `before_start` hook, SELinux.**
   Tracer: the hub (hk 7699, after panewire hk 7700). Grade A, T3.
 
