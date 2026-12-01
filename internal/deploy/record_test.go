@@ -3,6 +3,8 @@ package deploy_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -373,7 +375,12 @@ func TestContainerRecordFailureIsKeptAndRetriedBeforeNextDeploy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("hook failure changed deploy result: %v", err)
 	}
-	kept := filepath.Join(h.store.Dir, "web", "records", first.OpID+".json")
+	recordDir := filepath.Join(h.store.Dir, "web", "records")
+	entries, err := os.ReadDir(recordDir)
+	if err != nil || len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), first.OpID+".") {
+		t.Fatalf("kept record files = %v, %v", entries, err)
+	}
+	kept := filepath.Join(recordDir, entries[0].Name())
 	payload, err := os.ReadFile(kept)
 	if err != nil || !strings.Contains(string(payload), `"source":"shiftgate deploy op `+first.OpID+`"`) {
 		t.Fatalf("kept record = %s, %v", payload, err)
@@ -665,6 +672,7 @@ func TestRepeatedRecoveryRecordsKeepDistinctPayloads(t *testing.T) {
 		t.Fatal(err)
 	}
 	var payloads [][]byte
+	var names []string
 	for _, entry := range entries {
 		if entry.Type().IsRegular() && strings.HasSuffix(entry.Name(), ".json") {
 			payload, err := os.ReadFile(filepath.Join(dir, entry.Name()))
@@ -672,10 +680,24 @@ func TestRepeatedRecoveryRecordsKeepDistinctPayloads(t *testing.T) {
 				t.Fatal(err)
 			}
 			payloads = append(payloads, payload)
+			names = append(names, entry.Name())
 		}
 	}
 	if len(payloads) != 2 || string(payloads[0]) == string(payloads[1]) {
 		t.Fatalf("expected two distinct pending records for one op ID, got %q", payloads)
+	}
+	var opID string
+	for i, payload := range payloads {
+		sum := sha256.Sum256(payload)
+		parts := strings.Split(names[i], ".")
+		if len(parts) != 3 || parts[1] != hex.EncodeToString(sum[:])[:8] || parts[2] != "json" {
+			t.Fatalf("kept record name %q does not include its payload sha8", names[i])
+		}
+		if i == 0 {
+			opID = parts[0]
+		} else if parts[0] != opID {
+			t.Fatalf("kept record op IDs differ: %q and %q", opID, parts[0])
+		}
 	}
 	h.cfg.Record.Command = capture
 	h.gate.Registry = recordResolver(digest(2))
