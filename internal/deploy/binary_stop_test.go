@@ -439,3 +439,116 @@ func TestBinaryStopStartBeforeStartReplay(t *testing.T) {
 		})
 	}
 }
+
+// A reboot between two rollback steps can bring the unit back up. Restore and
+// before_start need it down, so a replay stops it again before either runs.
+func TestBinaryStopStartRollbackReplayStopsRebootedUnit(t *testing.T) {
+	for _, tc := range []struct {
+		point   binaryCheckpoint
+		version string // what the installed path prints when the replayed stop runs
+	}{
+		{"rollback_restore", "v1.1.0"},
+		{"rollback_before_start", "v1.0.0"},
+	} {
+		t.Run(string(tc.point), func(t *testing.T) {
+			f := newReleaseFixture(t)
+			f.old()
+			original := f.read(f.path)
+			_, trace := f.splitUnit(`start:forward) echo active > "$STATE"; echo 42 > "$PIDF"; exit 6;;`, 1)
+			f.crashInRollbackAt(tc.point)
+			opID := f.state().Pending.OpID
+			dir := filepath.Dir(f.path)
+			f.write(filepath.Join(dir, "unit-state"), "active", 0o600)
+			f.write(filepath.Join(dir, "pid"), "42", 0o600)
+			f.recoverUnit(1)
+			f.assertUnitRestored(original, "start_failed")
+			f.assertSteps(trace, opID,
+				"gate forward v1.0.0 -", "gate forward v1.0.0 -", "stop forward v1.0.0 -",
+				"before_start forward v1.0.0 b1", "start forward v1.1.0 -", "stop rollback v1.1.0 -",
+				"stop rollback "+tc.version+" -", "before_start rollback v1.0.0 b1",
+				"start rollback v1.0.0 -", "ready rollback v1.0.0 -", "health rollback v1.0.0 42")
+		})
+	}
+}
+
+// A failed unit has no process, so it counts as stopped: a crashed service can
+// be deployed over, and a build that exits non-zero on SIGTERM can be stopped.
+func TestBinaryStopStartTreatsFailedUnitAsStopped(t *testing.T) {
+	t.Run("deploy over a crashed unit", func(t *testing.T) {
+		f := newReleaseFixture(t)
+		f.old()
+		_, trace := f.splitUnit(`stop:forward) exit 0;;`, 1) // stop leaves a failed unit failed
+		dir := filepath.Dir(f.path)
+		f.write(filepath.Join(dir, "unit-state"), "failed", 0o600)
+		f.write(filepath.Join(dir, "pid"), "0", 0o600)
+		f.follow(0, FollowDeployed, "")
+		f.assertInstalled("v1.1.0")
+		f.assertSteps(trace, f.opID(),
+			"gate forward v1.0.0 -", "gate forward v1.0.0 -", "stop forward v1.0.0 -",
+			"before_start forward v1.0.0 b1", "start forward v1.1.0 -", "ready forward v1.1.0 -", "health forward v1.1.0 42")
+	})
+	// A main process left behind is not stopped, whatever systemd calls the unit.
+	for _, state := range []string{"failed", "inactive"} {
+		t.Run(state+" with a main PID is stop_failed", func(t *testing.T) {
+			f := newReleaseFixture(t)
+			f.old()
+			original := f.read(f.path)
+			f.splitUnit(fmt.Sprintf(`stop:forward) echo %s > "$STATE"; echo 42 > "$PIDF"; exit 0;;`, state), 1)
+			f.follow(1, "", "")
+			f.assertUnitRestored(original, "stop_failed")
+			f.assertFailedUnitRecord("8", "stop")
+		})
+	}
+	t.Run("rollback stops a build that ends failed", func(t *testing.T) {
+		f := newReleaseFixture(t)
+		f.old()
+		original := f.read(f.path)
+		f.splitUnit(`ready:forward) exit 6;; stop:rollback) echo failed > "$STATE"; echo 0 > "$PIDF"; exit 0;;`, 1)
+		f.follow(1, "", "")
+		f.assertUnitRestored(original, "health_failed")
+	})
+}
+
+// driftingDirectory reports another directory's identity once drifted, as an
+// install directory that was replaced during the run.
+type driftingDirectory struct {
+	installDirectory
+	drifted *bool
+}
+
+func (d driftingDirectory) Stat() (os.FileInfo, error) {
+	if *d.drifted {
+		return os.Stat(os.TempDir())
+	}
+	return d.installDirectory.Stat()
+}
+
+// Filesystem contract A: an install directory that changed during the run is
+// not the release's fault, so it sets no hold, also after the unit was stopped.
+func TestBinaryStopStartInstallDirChangeAfterStopSetsNoHold(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.old()
+	_, trace := f.splitUnit("", 1)
+	drifted := false
+	f.gate.binaryOpenDir = func(path string) (installDirectory, error) {
+		dir, err := openInstallDirectory(path)
+		if err != nil {
+			return nil, err
+		}
+		return driftingDirectory{installDirectory: dir, drifted: &drifted}, nil
+	}
+	f.gate.binaryCheckpoint = func(point binaryCheckpoint) {
+		if point == checkpointStopped {
+			drifted = true
+		}
+	}
+	f.follow(1, "", "")
+	if s := f.state(); s.Pending != nil || s.Hold != nil || s.InstalledTag != "v1.0.0" {
+		t.Fatalf("an install directory change must clear the intent and set no hold: %+v", s)
+	}
+	f.assertNoWorkFiles()
+	f.assertSteps(trace, f.opID(),
+		"gate forward v1.0.0 -", "gate forward v1.0.0 -", "stop forward v1.0.0 -",
+		"before_start forward v1.0.0 b1",
+		"start rollback v1.0.0 -", "ready rollback v1.0.0 -", "health rollback v1.0.0 42")
+}

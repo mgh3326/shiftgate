@@ -463,10 +463,11 @@ gap and needs them. Refused configurations exit 78.
 
 - The `gate` runs once, before `stop`: it authorizes the stop, and it is not
   asked again once the service is down.
-- `stop` must leave the unit `inactive`. Then each `before_start` runs with
-  `{phase}` `forward`, shiftgate switches the binary and runs `start`, and
-  `ready` and the window follow as for `restart`.
-- If `stop` fails, the unit is not inactive after it, or a `before_start`
+- After `stop` the unit counts as stopped when it is `inactive` or `failed`
+  with no main PID. Then each `before_start` runs with `{phase}` `forward`,
+  shiftgate switches the binary and runs `start`, and `ready` and the window
+  follow as for `restart`.
+- If `stop` fails, the unit is not stopped after it, or a `before_start`
   fails, nothing is switched. Shiftgate starts the unchanged build and runs
   `ready` and the window on it, removes its staged file and exits 1 with hold
   `stop_failed` or `before_start_failed`. Without the hold every tick would

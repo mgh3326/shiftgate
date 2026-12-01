@@ -312,6 +312,12 @@ func (r *binaryRun) resumeUnitRollback(ctx context.Context, p *state.BinaryInten
 			(step == unitRestart && r.bin.SplitLifecycle()) {
 			return r.recoveryError("saved rollback step %s does not match the configured stop and start or restart", step)
 		}
+		if replay && r.bin.SplitLifecycle() && (step == unitRestore || step == unitBeforeStart) {
+			if err := r.reenterStopIfRunning(ctx, p); err != nil {
+				return err
+			}
+			step = p.RollbackStep
+		}
 		// Stop and restore check their own state, so a replay needs no rewind.
 		if replay && step != unitRestore && step != unitStop {
 			if _, err := r.rewindUnitRollback(ctx, p); err != nil {
@@ -330,7 +336,7 @@ func (r *binaryRun) resumeUnitRollback(ctx context.Context, p *state.BinaryInten
 				break
 			}
 			var status binaryUnitStatus
-			if status, err = r.readUnit(ctx); err == nil && status.running() {
+			if status, err = r.readUnit(ctx); err == nil && !status.stopped() {
 				err = r.stopUnit(ctx, p, "rollback")
 			}
 		case unitRestore:
@@ -438,6 +444,9 @@ func unitForwardFailure(failedStep string) (reason, step string) {
 
 func (r *binaryRun) holdUnitFailure(p *state.BinaryIntent) string {
 	reason, _ := unitForwardFailure(p.FailedStep)
+	if p.NoHold {
+		return reason
+	}
 	if hold := r.cur.Hold; hold == nil || hold.Tag != p.Tag || hold.Reason != reason {
 		r.cur.Hold = &state.BinaryHold{Tag: p.Tag, Reason: reason, At: r.now()}
 	}

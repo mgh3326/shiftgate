@@ -105,6 +105,9 @@ type BinaryIntent struct {
 	// (forward, then rollback) that returned 0; a replay resumes after them.
 	Stop            BinaryStop `json:"stop,omitempty"`
 	BeforeStartDone int        `json:"before_start_done,omitempty"`
+	// NoHold marks an attempt whose failure is not the release's (the install
+	// directory changed, or a foreign file was in the way): it sets no hold.
+	NoHold bool `json:"no_hold,omitempty"`
 }
 
 type BinaryOp struct {
