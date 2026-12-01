@@ -87,7 +87,7 @@ func (g *Gate) retryRecords(ctx context.Context, service, pendingOp string, run 
 		return
 	}
 	if _, err := g.Cfg.Service(service); err == nil {
-		g.retryContainerRecords(ctx, service, pendingOp)
+		g.retryContainerRecords(ctx, service)
 		return
 	}
 	dir := g.recordDir(service)
@@ -99,18 +99,32 @@ func (g *Gate) retryRecords(ctx context.Context, service, pendingOp string, run 
 		g.logf("%s: list pending records: %v", service, err)
 		return
 	}
+	// A caller that holds no host lock takes it once for the whole batch,
+	// and only when a record is actually delivered.
+	var host *state.Lock
+	if run != nil {
+		host = run.host
+	}
 	for _, entry := range entries {
 		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") || isPendingRecord(entry.Name(), pendingOp) {
 			continue
 		}
+		if run != nil && host == nil {
+			host, err = run.Store.LockHost(true, run.hostWait())
+			if err != nil {
+				g.logf("%s: lock host for record retry: %v", service, lockErr(err))
+				return
+			}
+			defer host.Unlock()
+		}
 		path := filepath.Join(dir, entry.Name())
-		if err := g.retryRecord(ctx, path, run); err != nil {
+		if err := g.retryRecord(ctx, path, run, host); err != nil {
 			g.logf("%s: retry record %s: %v", service, entry.Name(), err)
 		}
 	}
 }
 
-func (g *Gate) retryContainerRecords(ctx context.Context, service, pendingOp string) {
+func (g *Gate) retryContainerRecords(ctx context.Context, service string) {
 	passCtx, cancel := context.WithTimeout(ctx, g.Cfg.Record.Timeout.D())
 	defer cancel()
 	lock, err := g.lockRecordQueue(passCtx, service)
@@ -136,7 +150,17 @@ func (g *Gate) retryContainerRecords(ctx context.Context, service, pendingOp str
 		if passCtx.Err() != nil {
 			return
 		}
-		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") || isPendingRecord(entry.Name(), pendingOp) {
+		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		// Recovery owns an open intent's record. Read it right before this
+		// record goes out: an operation can open one at any point in the pass.
+		pendingOp, err := g.pendingServiceOp(service)
+		if err != nil {
+			g.logf("%s: inspect pending record intent: %v", service, err)
+			return
+		}
+		if isPendingRecord(entry.Name(), pendingOp) {
 			continue
 		}
 		path := filepath.Join(dir, entry.Name())
@@ -232,29 +256,30 @@ func (g *Gate) retryServiceRecords(ctx context.Context, svc *config.Service) {
 	if svc == nil || bool(svc.Record) {
 		return
 	}
-	lock, err := g.Store.LockService(svc.Name)
+	g.retryRecords(ctx, svc.Name, "", nil)
+}
+
+// pendingServiceOp returns the op ID of the service's open intent, read under
+// the service lock; the lock is not held afterwards.
+func (g *Gate) pendingServiceOp(service string) (string, error) {
+	lock, err := g.Store.LockService(service)
 	if err != nil {
-		g.logf("%s: lock state to inspect pending record intent: %v", svc.Name, err)
-		return
+		return "", fmt.Errorf("lock state: %w", err)
 	}
-	cur, loadErr := g.Store.Load(svc.Name)
-	unlockErr := lock.Unlock()
+	cur, loadErr := g.Store.Load(service)
+	if err := lock.Unlock(); err != nil {
+		return "", fmt.Errorf("unlock state: %w", err)
+	}
 	if errors.Is(loadErr, state.ErrNoState) {
-		loadErr = nil
+		return "", nil
 	}
 	if loadErr != nil {
-		g.logf("%s: inspect pending record intent: %v", svc.Name, loadErr)
-		return
+		return "", loadErr
 	}
-	if unlockErr != nil {
-		g.logf("%s: unlock state after inspecting pending record intent: %v", svc.Name, unlockErr)
-		return
+	if cur.Pending == nil {
+		return "", nil
 	}
-	pendingOp := ""
-	if cur != nil && cur.Pending != nil {
-		pendingOp = cur.Pending.OpID
-	}
-	g.retryRecords(ctx, svc.Name, pendingOp, nil)
+	return cur.Pending.OpID, nil
 }
 
 func (g *Gate) recordsDisabled(name string) bool {
@@ -267,12 +292,17 @@ func (g *Gate) recordsDisabled(name string) bool {
 	return false
 }
 
-func (g *Gate) retryRecord(ctx context.Context, path string, run *binaryRun) error {
+func (g *Gate) retryRecord(ctx context.Context, path string, run *binaryRun, host *state.Lock) error {
 	payload, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
-	if err := runRecordHook(ctx, g.Cfg.Record, payload, run); err != nil {
+	if run == nil {
+		err = runRecordCommand(ctx, g.Cfg.Record, payload)
+	} else {
+		err = runRecordCommand(ctx, g.Cfg.Record, payload, run.lock.File(), host.File())
+	}
+	if err != nil {
 		return fmt.Errorf("record command failed: %w", err)
 	}
 	return os.Remove(path)
