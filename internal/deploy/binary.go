@@ -187,7 +187,7 @@ func (g *Gate) runBinary(ctx context.Context, name, op, tag string) (*BinaryResu
 	if p := r.cur.Pending; p != nil {
 		return nil, r.recoveryError("unfinished %s (op %s, phase %s)", p.Op, p.OpID, p.Phase)
 	}
-	r.retryRecords(ctx, name, "")
+	r.retryRecords(ctx, name, "", lock.File())
 	if hold := r.cur.ManualHold; op == "follow" && hold != nil {
 		return r.result(FollowHeld, "", "manual: "+hold.Reason), nil
 	}
@@ -530,7 +530,7 @@ func (r *binaryRun) recoveryError(format string, args ...any) error {
 
 func (r *binaryRun) prepareRecord(p *state.BinaryIntent, outcome, reason, step, stepName string) error {
 	r.cur.LastOp = &state.BinaryOp{OpID: p.OpID, Op: p.Op, Tag: p.Tag, Result: outcome, Reason: reason}
-	if r.Cfg.Record != nil && len(p.Record) == 0 {
+	if r.Cfg.Record != nil && !bool(r.bin.Record) && len(p.Record) == 0 {
 		record := deployRecord{
 			Schema: "deploy-record/v0", Service: r.bin.Name, Target: r.Cfg.Record.Target,
 			DeployedAt: r.now().Format(time.RFC3339Nano), Source: fmt.Sprintf("shiftgate %s op %s", p.Op, p.OpID),
@@ -589,7 +589,7 @@ func (r *binaryRun) finish(ctx context.Context, p *state.BinaryIntent) error {
 	}
 	r.removeDownload(p)
 	if !p.RecordHandled {
-		if err := r.deliverOrKeepRecord(ctx, r.bin.Name, p.OpID, p.Record); err != nil {
+		if err := r.deliverOrKeepRecord(context.WithoutCancel(ctx), r.bin.Name, p.OpID, p.Record, r.lock.File()); err != nil {
 			return r.recoveryError("persist failed record delivery: %v", err)
 		}
 	}

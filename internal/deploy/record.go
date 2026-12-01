@@ -52,10 +52,11 @@ func (g *Gate) finishRecorded(ctx context.Context, ss *session, operation string
 }
 
 func (g *Gate) sendRecord(ctx context.Context, svc *config.Service, swap state.SwapRecord, operation string) error {
-	hook := g.Cfg.Record
-	if _, err := exec.LookPath(hook.Command[0]); err != nil {
-		return err
+	if bool(svc.Record) || g.Cfg.Record == nil {
+		return nil
 	}
+	hook := g.Cfg.Record
+	_, commandErr := exec.LookPath(hook.Command[0])
 	record := deployRecord{
 		Schema: "deploy-record/v0", Service: swap.Service, Target: hook.Target,
 		DeployedAt:  swap.Time.UTC().Format(time.RFC3339Nano),
@@ -83,7 +84,7 @@ func (g *Gate) sendRecord(ctx context.Context, svc *config.Service, swap state.S
 	if err != nil {
 		return err
 	}
-	if err := runRecordCommand(ctx, hook, payload); err != nil {
+	if err := g.deliverOrKeepRecordAfterError(ctx, svc.Name, swap.OpID, payload, commandErr); err != nil {
 		return err
 	}
 	if headErr != nil || previousErr != nil {

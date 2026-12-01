@@ -49,6 +49,7 @@ func (g *Gate) Follow(ctx context.Context, name, tag string) (*FollowResult, err
 	if !registry.ValidTag(tag) {
 		return nil, fail(CodeUsage, "--tag %q is not a valid image tag", tag)
 	}
+	g.retryServiceRecords(ctx, svc)
 	// Read committed state before consulting the registry, then check again
 	// under the service lock so a hold arriving during resolution wins.
 	if cur, err := g.Store.Load(name); err == nil && cur.ManualHold != nil {
