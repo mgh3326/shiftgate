@@ -66,7 +66,7 @@ func (g *Gate) Follow(ctx context.Context, name, tag string) (*FollowResult, err
 	if err != nil {
 		return nil, err
 	}
-	defer ss.release()
+	defer g.finishRecorded(ctx, ss, "follow")
 	if err := g.requirePending(ss); err != nil {
 		return nil, err
 	}

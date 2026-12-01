@@ -1,0 +1,269 @@
+package deploy_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"testing/cryptotest"
+	"time"
+
+	"github.com/mgh3326/shiftgate/internal/config"
+	"github.com/mgh3326/shiftgate/internal/deploy"
+	"github.com/mgh3326/shiftgate/internal/docker"
+	"github.com/mgh3326/shiftgate/internal/registry"
+	"github.com/mgh3326/shiftgate/internal/state"
+)
+
+const revision1 = "1111111111111111111111111111111111111111"
+const revision2 = "2222222222222222222222222222222222222222"
+
+func TestRecordHelper(t *testing.T) {
+	args := os.Args
+	if len(args) < 5 || args[len(args)-4] != "--" {
+		return
+	}
+	mode, dir, output := args[len(args)-3], args[len(args)-2], args[len(args)-1]
+	if mode == "timeout" {
+		time.Sleep(time.Hour)
+		os.Exit(2)
+	}
+	if mode == "exit" {
+		fmt.Fprintln(os.Stdout, "hook stdout sentinel")
+		fmt.Fprintln(os.Stderr, "hook stderr sentinel")
+		os.Exit(1)
+	}
+	store := state.Store{Dir: dir}
+	lock, err := store.LockService("web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Unlock()
+	current, err := store.Load("web")
+	if err != nil || current.Pending != nil {
+		t.Fatalf("state at hook invocation: %+v, %v", current, err)
+	}
+	if _, err := os.Stat(store.LogPath("web")); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.OpenFile(output, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if _, err := fmt.Fprintln(file, string(payload)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (h *harness) configureRecord(mode string) string {
+	h.t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	output := filepath.Join(h.t.TempDir(), "records")
+	timeout := config.Duration(time.Second)
+	if mode == "capture" {
+		// The re-exec test binary has a one-second exit delay under -race.
+		timeout = config.Duration(5 * time.Second)
+	}
+	h.cfg.Record = &config.Record{
+		Command: []string{exe, "-test.run=^TestRecordHelper$", "--", mode, h.store.Dir, output},
+		Target:  "oci", Timeout: &timeout,
+	}
+	return output
+}
+
+func readRecord(t *testing.T, output string) map[string]any {
+	t.Helper()
+	payload, err := os.ReadFile(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record map[string]any
+	if err := json.Unmarshal(payload, &record); err != nil {
+		t.Fatal(err)
+	}
+	return record
+}
+
+func TestDeployRecord(t *testing.T) {
+	h := newHarness(t)
+	h.docker.imageInfo[digest(1)] = docker.ImageInfo{Revision: revision1}
+	h.docker.imageInfo[digest(2)] = docker.ImageInfo{Revision: revision2}
+	h.mustDeploy(1)
+	output := h.configureRecord("capture")
+	h.gate.Now = func() time.Time {
+		return time.Date(2026, 12, 1, 19, 53, 21, 123456000, time.FixedZone("KST", 9*60*60))
+	}
+	result, err := h.gate.Deploy(context.Background(), "web", digest(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"approval_ref": nil, "deployed_at": "2026-12-01T10:53:21.123456Z",
+		"deployed_ref": h.cfg.Services[0].Image + "@" + digest(2),
+		"failed_step":  nil, "failed_step_name": nil, "head_sha": revision2,
+		"included_prs": []any{}, "job_id": nil, "previous_ref": revision1,
+		"release": nil, "result": "success", "schema": "deploy-record/v0",
+		"service": "web", "source": "shiftgate deploy op " + result.OpID, "target": "oci",
+	}
+	if got := readRecord(t, output); !reflect.DeepEqual(got, want) {
+		t.Fatalf("record = %#v, want %#v", got, want)
+	}
+}
+
+func TestUnhealthyDeployRecord(t *testing.T) {
+	h := newHarness(t)
+	h.docker.imageInfo[digest(1)] = docker.ImageInfo{Revision: revision1}
+	h.health.bad[digest(1)] = true
+	_, baseline := h.gate.Deploy(context.Background(), "web", digest(1))
+
+	h = newHarness(t)
+	h.docker.imageInfo[digest(1)] = docker.ImageInfo{Revision: revision1}
+	h.health.bad[digest(1)] = true
+	output := h.configureRecord("capture")
+	_, err := h.gate.Deploy(context.Background(), "web", digest(1))
+	if code := deploy.ExitCode(err); code != deploy.CodeFailed || code != deploy.ExitCode(baseline) {
+		t.Fatalf("deploy error = %v, baseline = %v", err, baseline)
+	}
+	got := readRecord(t, output)
+	if got["result"] != "failure" || got["failed_step"] != "unhealthy" || got["failed_step_name"] != h.state().LastError || got["previous_ref"] != nil {
+		t.Fatalf("record = %#v", got)
+	}
+}
+
+func TestRecordCommandFailureIsolation(t *testing.T) {
+	run := func(t *testing.T, mode string) (int, []byte, []byte, string) {
+		t.Helper()
+		h := newHarness(t)
+		h.gate.Now = func() time.Time { return time.Unix(0, 0) }
+		h.docker.imageInfo[digest(1)] = docker.ImageInfo{Revision: revision1}
+		var log bytes.Buffer
+		h.gate.Log = &log
+		if mode != "" {
+			h.configureRecord(mode)
+		}
+		if mode == "missing" {
+			h.cfg.Record.Command = []string{filepath.Join(t.TempDir(), "missing")}
+		}
+		cryptotest.SetGlobalRandom(t, 7692)
+		_, err := h.gate.Deploy(context.Background(), "web", digest(1))
+		stateJSON, readErr := os.ReadFile(h.store.Path("web"))
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		swapLog, readErr := os.ReadFile(h.store.LogPath("web"))
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		return deploy.ExitCode(err), stateJSON, swapLog, log.String()
+	}
+
+	wantCode, wantState, wantLog, baseline := run(t, "")
+	const prefix = "shiftgate: web: record command failed (the operation result stands): "
+	if wantCode != 0 || strings.Contains(baseline, prefix) {
+		t.Fatalf("baseline exit = %d, log = %q", wantCode, baseline)
+	}
+	for _, tc := range []struct{ mode, reason string }{
+		{"exit", "exit status 1"}, {"timeout", "timed out after 1s"}, {"missing", "no such file or directory"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			code, stateJSON, swapLog, log := run(t, tc.mode)
+			if code != wantCode || !bytes.Equal(stateJSON, wantState) || !bytes.Equal(swapLog, wantLog) {
+				t.Fatalf("baseline differs: exit = %d, state = %s, swaps = %s", code, stateJSON, swapLog)
+			}
+			if strings.Count(log, prefix) != 1 || !strings.Contains(log, tc.reason) || strings.Contains(log, "sentinel") {
+				t.Fatalf("unexpected log: %q", log)
+			}
+		})
+	}
+}
+
+type recordResolver string
+
+func (r recordResolver) Digest(context.Context, string, string, *registry.Credentials) (string, error) {
+	return string(r), nil
+}
+
+func TestFollowRecord(t *testing.T) {
+	h := newHarness(t)
+	h.mustDeploy(1)
+	current := h.state()
+	current.Hold = &state.Hold{Digest: digest(2)}
+	if err := h.store.Save(current); err != nil {
+		t.Fatal(err)
+	}
+	output := h.configureRecord("capture")
+	for i, action := range []string{deploy.FollowUpToDate, deploy.FollowHeld} {
+		h.gate.Registry = recordResolver(digest(i + 1))
+		result, err := h.gate.Follow(context.Background(), "web", "latest")
+		if err != nil || result.Action != action {
+			t.Fatalf("follow = %+v, %v, want %s", result, err, action)
+		}
+		if _, err := os.Stat(output); !os.IsNotExist(err) {
+			t.Fatalf("follow %s invoked the command", action)
+		}
+	}
+
+	h.gate.Registry = recordResolver(digest(3))
+	var log bytes.Buffer
+	h.gate.Log = &log
+	result, err := h.gate.Follow(context.Background(), "web", "latest")
+	if err != nil || result.Action != deploy.FollowDeployed {
+		t.Fatalf("follow = %+v, %v", result, err)
+	}
+	record := readRecord(t, output)
+	if record["source"] != "shiftgate follow op "+result.Deploy.OpID || record["head_sha"] != nil || record["previous_ref"] != nil {
+		t.Fatalf("record = %#v", record)
+	}
+	if strings.Count(log.String(), "record command failed (the operation result stands): could not read an image revision label") != 1 {
+		t.Fatalf("unexpected log: %q", log.String())
+	}
+}
+
+func TestRollbackAndRecoverRecords(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t)
+	h.docker.imageInfo[digest(1)] = docker.ImageInfo{Revision: revision1}
+	h.docker.imageInfo[digest(2)] = docker.ImageInfo{Revision: revision2}
+	h.mustDeploy(1)
+	h.mustDeploy(2)
+	output := h.configureRecord("capture")
+	result, err := h.gate.Rollback(ctx, "web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := readRecord(t, output)
+	if record["source"] != "shiftgate rollback op "+result.OpID || record["head_sha"] != revision1 || record["previous_ref"] != revision2 {
+		t.Fatalf("rollback record = %#v", record)
+	}
+
+	current := h.state()
+	current.Pending = &state.Intent{
+		OpID: "interrupted", Op: "deploy", Phase: state.PhaseStarting,
+		From: current.Active, To: *current.Previous, StartedAt: time.Now(),
+	}
+	if err := h.store.Save(current); err != nil {
+		t.Fatal(err)
+	}
+	output = h.configureRecord("capture")
+	if _, err := h.gate.Recover(ctx, "web"); err != nil {
+		t.Fatal(err)
+	}
+	record = readRecord(t, output)
+	if record["source"] != "shiftgate recover op interrupted" || record["failed_step"] != "recovered_abort" || record["head_sha"] != revision2 || record["previous_ref"] != revision1 {
+		t.Fatalf("recover record = %#v", record)
+	}
+}
