@@ -200,6 +200,7 @@ if mkdir "$1/first-restart" 2>/dev/null; then
         /bin/sleep 0.05
         i=$((i+1))
     done
+    : > "$1/orphan-done"
 fi
 `,
 		"tool": "#!/bin/sh\necho v1.0.0\n",
@@ -287,13 +288,21 @@ fi
 	}
 	deadline = time.Now().Add(5 * time.Second)
 	for {
-		err := tryLock()
+		_, err := os.Stat(filepath.Join(dir, "orphan-done"))
 		if err == nil {
-			released = true
-			break
+			err = tryLock()
+			if err == nil {
+				released = true
+				break
+			}
+			if !errors.Is(err, syscall.EWOULDBLOCK) {
+				t.Fatalf("probe lock after release: %v", err)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
 		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) || time.Now().After(deadline) {
-			t.Fatalf("lock did not clear after releasing the orphan: %v", err)
+		if time.Now().After(deadline) {
+			t.Fatalf("orphan did not exit and release the lock: %v", err)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
