@@ -5,9 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
-	"slices"
-	"syscall"
 	"time"
 
 	"github.com/mgh3326/shiftgate/internal/config"
@@ -63,12 +60,6 @@ const (
 	BinaryRollingBack        BinaryPhase = "rolling_back"
 )
 
-// BinarySavedRecord retains an older forward failure during unit rollback.
-type BinarySavedRecord struct {
-	Payload json.RawMessage `json:"payload"`
-	Handled bool            `json:"handled,omitempty"`
-}
-
 type BinaryIntent struct {
 	OpID           string       `json:"op_id"`
 	Op             string       `json:"op"`
@@ -93,16 +84,7 @@ type BinaryIntent struct {
 	Previous       *BinaryRelease  `json:"previous,omitempty"`
 
 	// The failed step can differ from the next step that recover runs.
-	RollbackFailedStep       string             `json:"rollback_failed_step,omitempty"`
-	ForwardRecord            *BinarySavedRecord `json:"forward_record,omitempty"`
-	RollbackRecordsJournaled bool               `json:"rollback_records_journaled,omitempty"`
-}
-
-type BinaryPendingRecord struct {
-	OpID    string          `json:"op_id"`
-	Step    string          `json:"step"`
-	SHA256  string          `json:"sha256"`
-	Payload json.RawMessage `json:"payload"`
+	RollbackFailedStep string `json:"rollback_failed_step,omitempty"`
 }
 
 type BinaryOp struct {
@@ -114,18 +96,17 @@ type BinaryOp struct {
 }
 
 type BinaryState struct {
-	Kind            string                `json:"kind"`
-	InstalledTag    string                `json:"installed_tag"`
-	InstalledAsset  *string               `json:"installed_asset"`
-	InstalledSHA256 string                `json:"installed_sha256"`
-	InstalledCommit *string               `json:"installed_commit"`
-	Kept            []BinaryRelease       `json:"kept"`
-	Hold            *BinaryHold           `json:"hold"`
-	ManualHold      *ManualHold           `json:"manual_hold"`
-	Gate            *BinaryGate           `json:"gate"`
-	Pending         *BinaryIntent         `json:"pending"`
-	LastOp          *BinaryOp             `json:"last_op,omitempty"`
-	PendingRecords  []BinaryPendingRecord `json:"pending_records,omitempty"`
+	Kind            string          `json:"kind"`
+	InstalledTag    string          `json:"installed_tag"`
+	InstalledAsset  *string         `json:"installed_asset"`
+	InstalledSHA256 string          `json:"installed_sha256"`
+	InstalledCommit *string         `json:"installed_commit"`
+	Kept            []BinaryRelease `json:"kept"`
+	Hold            *BinaryHold     `json:"hold"`
+	ManualHold      *ManualHold     `json:"manual_hold"`
+	Gate            *BinaryGate     `json:"gate"`
+	Pending         *BinaryIntent   `json:"pending"`
+	LastOp          *BinaryOp       `json:"last_op,omitempty"`
 }
 
 func (s *BinaryState) Installed(path string) *BinaryRelease {
@@ -173,75 +154,7 @@ func (st Store) LoadBinary(name string) (*BinaryState, error) {
 	return &s, nil
 }
 
-// LockBinaryRecordDrain serializes deliveries for one binary. Service
-// transitions never take this lock.
-func (st Store) LockBinaryRecordDrain(name string) (*Lock, error) {
-	return flock(filepath.Join(st.serviceDir(name), "records.lock"), syscall.LOCK_EX)
-}
-
-func (st Store) lockBinaryStateWrite(name string) (*Lock, error) {
-	if err := os.Mkdir(st.serviceDir(name), 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-		return nil, err
-	}
-	return lockWait(filepath.Join(st.serviceDir(name), "state-write.lock"), syscall.LOCK_EX, 30*time.Second)
-}
-
 func (st Store) SaveBinary(name string, s *BinaryState) error {
-	lock, err := st.lockBinaryStateWrite(name)
-	if err != nil {
-		return err
-	}
-	defer lock.Unlock()
-	return st.writeBinary(name, s)
-}
-
-// SaveBinaryTransition writes service state with the latest record list.
-// The caller owns the service lock. A concurrent record acknowledgement
-// may only change PendingRecords, which are merged under the write lock.
-func (st Store) SaveBinaryTransition(name string, s *BinaryState, added []BinaryPendingRecord) error {
-	lock, err := st.lockBinaryStateWrite(name)
-	if err != nil {
-		return err
-	}
-	defer lock.Unlock()
-	latest, err := st.LoadBinary(name)
-	switch {
-	case err == nil:
-		s.PendingRecords = latest.PendingRecords
-	case errors.Is(err, ErrNoState):
-		s.PendingRecords = nil
-	default:
-		return err
-	}
-	for _, entry := range added {
-		if !slices.ContainsFunc(s.PendingRecords, entry.sameKey) {
-			s.PendingRecords = append(s.PendingRecords, entry)
-		}
-	}
-	return st.writeBinary(name, s)
-}
-
-func (st Store) AcknowledgeBinaryRecords(name string, delivered []BinaryPendingRecord) error {
-	lock, err := st.lockBinaryStateWrite(name)
-	if err != nil {
-		return err
-	}
-	defer lock.Unlock()
-	latest, err := st.LoadBinary(name)
-	if err != nil {
-		return err
-	}
-	latest.PendingRecords = slices.DeleteFunc(latest.PendingRecords, func(entry BinaryPendingRecord) bool {
-		return slices.ContainsFunc(delivered, entry.sameKey)
-	})
-	return st.writeBinary(name, latest)
-}
-
-func (entry BinaryPendingRecord) sameKey(other BinaryPendingRecord) bool {
-	return entry.OpID == other.OpID && entry.Step == other.Step && entry.SHA256 == other.SHA256
-}
-
-func (st Store) writeBinary(name string, s *BinaryState) error {
 	s.Kind = "binary"
 	if s.Kept == nil {
 		s.Kept = []BinaryRelease{}

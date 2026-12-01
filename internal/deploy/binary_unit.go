@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -271,15 +272,10 @@ func (r *binaryRun) rollbackUnitAfter(ctx context.Context, p *state.BinaryIntent
 	}
 	p.Phase, p.RollbackStep = state.BinaryRollingBack, unitRestore
 	p.RestartDone = false
-	if len(p.Record) != 0 {
-		// Older versions recorded the forward failure before recovery.
-		p.ForwardRecord = &state.BinarySavedRecord{Payload: p.Record, Handled: p.RecordHandled}
-		p.Record, p.RecordHandled = nil, false
-	}
-	if err := r.journalUnitRollbackRecords(p); err != nil {
+	r.logf("%s: %s failed: %v", r.bin.Name, step, cause)
+	if err := r.saveIntent(p); err != nil {
 		return err
 	}
-	r.logf("%s: %s failed: %v", r.bin.Name, step, cause)
 	return r.resumeUnitRollback(ctx, p)
 }
 
@@ -288,9 +284,6 @@ func (r *binaryRun) resumeUnitRollback(ctx context.Context, p *state.BinaryInten
 	defer cancel()
 
 	if p.Previous == nil {
-		if err := r.journalUnitRollbackRecords(p); err != nil {
-			return err
-		}
 		return r.failUnitRollback(p, "rollback_restore", unitRestore, errors.New("missing previous build"))
 	}
 	for replay := true; ; replay = false {
@@ -303,18 +296,11 @@ func (r *binaryRun) resumeUnitRollback(ctx context.Context, p *state.BinaryInten
 				return r.recoveryError("saved rollback step health requires hooks.health")
 			}
 		}
-		if replay {
-			if step != unitRestore {
-				if _, err := r.rewindUnitRollback(ctx, p); err != nil {
-					return err
-				}
-				step = p.RollbackStep
-			}
-			// Preserve even a legacy intent verbatim when rechecking
-			// fails. Migrate its payloads only after the check succeeds.
-			if err := r.journalUnitRollbackRecords(p); err != nil {
+		if replay && step != unitRestore {
+			if _, err := r.rewindUnitRollback(ctx, p); err != nil {
 				return err
 			}
+			step = p.RollbackStep
 		}
 		r.checkpoint(binaryCheckpoint("rollback_" + step))
 		var next string
@@ -389,36 +375,6 @@ func (r *binaryRun) resumeUnitRollback(ctx context.Context, p *state.BinaryInten
 	}
 }
 
-// journalUnitRollbackRecords writes the forward failure exactly once per
-// operation and adopts undelivered payloads from older rollback intents.
-func (r *binaryRun) journalUnitRollbackRecords(p *state.BinaryIntent) error {
-	if p.RollbackRecordsJournaled {
-		return nil
-	}
-	if saved := p.ForwardRecord; saved != nil {
-		if !saved.Handled {
-			r.addPendingBinaryRecord(p.OpID, "forward/"+p.FailedStep, saved.Payload)
-		}
-	} else {
-		_, step := unitForwardFailure(p.FailedStep)
-		payload, err := r.binaryRecordPayload(p, "failure", step, p.FailedStep)
-		if err != nil {
-			return r.recoveryError("encode forward failure record: %v", err)
-		}
-		r.addPendingBinaryRecord(p.OpID, "forward/"+p.FailedStep, payload)
-	}
-	if !p.RecordHandled {
-		step := p.RollbackFailedStep
-		if step == "" {
-			step = p.RollbackStep
-		}
-		r.addPendingBinaryRecord(p.OpID, "rollback/"+step, p.Record)
-	}
-	p.ForwardRecord, p.Record, p.RecordHandled = nil, nil, false
-	p.RollbackRecordsJournaled = true
-	return r.saveIntent(p)
-}
-
 func unitForwardFailure(failedStep string) (reason, step string) {
 	if failedStep == "restart" || failedStep == "switch" {
 		return "start_failed", "8"
@@ -436,19 +392,35 @@ func (r *binaryRun) holdUnitFailure(p *state.BinaryIntent) string {
 
 func (r *binaryRun) failUnitRollback(p *state.BinaryIntent, failed, step string, cause error) error {
 	r.holdUnitFailure(p)
+	var forward, rollback json.RawMessage
+	var err error
+	if !p.RecordHandled {
+		forward = p.Record // Already saved by older forward implementations.
+		if len(forward) == 0 {
+			_, forwardStep := unitForwardFailure(p.FailedStep)
+			forward, err = r.binaryRecordPayload(p, "failure", forwardStep, p.FailedStep)
+			if err != nil {
+				return r.recoveryError("encode forward failure record: %v", err)
+			}
+		}
+		p.RecordHandled = true
+	}
 	if last := r.cur.LastOp; last == nil || last.OpID != p.OpID || last.Reason != failed || p.RollbackFailedStep != step {
-		payload, err := r.binaryRecordPayload(p, "failure", failed, step)
+		rollback, err = r.binaryRecordPayload(p, "failure", failed, step)
 		if err != nil {
 			return r.recoveryError("encode rollback failure record: %v", err)
 		}
-		r.addPendingBinaryRecord(p.OpID, "rollback/"+step, payload)
 	}
 	p.RollbackFailedStep = step
 	r.cur.LastOp = &state.BinaryOp{OpID: p.OpID, Op: p.Op, Tag: p.Tag, Result: "failure", Reason: failed}
 	if err := r.saveIntent(p); err != nil {
 		return err
 	}
-	r.checkpoint("rollback_failure_saved")
+	for _, payload := range []json.RawMessage{forward, rollback} {
+		if len(payload) != 0 {
+			r.records = append(r.records, binaryRecordAttempt{opID: p.OpID, payload: payload})
+		}
+	}
 	return r.recoveryError("%s (%s): %v", failed, step, cause)
 }
 
@@ -491,9 +463,9 @@ func (r *binaryRun) finishUnitRollback(ctx context.Context, p *state.BinaryInten
 	reason := r.holdUnitFailure(p)
 	r.rememberBackup(p)
 	r.cur.Install(*p.Previous)
-	r.cur.LastOp = &state.BinaryOp{OpID: p.OpID, Op: p.Op, Tag: p.Tag, Result: "failure", Reason: reason}
 	p.Phase = state.BinaryRollbackFinalizing
-	if err := r.saveIntent(p); err != nil {
+	_, step := unitForwardFailure(p.FailedStep)
+	if err := r.prepareRecord(p, "failure", reason, step, p.FailedStep); err != nil {
 		return false, err
 	}
 	r.checkpoint(binaryCheckpoint(state.BinaryRollbackFinalizing))

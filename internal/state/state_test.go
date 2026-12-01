@@ -110,28 +110,3 @@ func TestSaveBinaryAllowsTraverseOnlyProvisionedAncestor(t *testing.T) {
 		t.Fatalf("journal write under provisioned ancestor: %v", err)
 	}
 }
-
-func TestBinaryTransitionDoesNotResurrectAcknowledgedRecords(t *testing.T) {
-	st := state.Store{Dir: t.TempDir()}
-	old := state.BinaryPendingRecord{OpID: "old", Step: "ready", SHA256: "digest", Payload: json.RawMessage(`{"old":true}`)}
-	initial := &state.BinaryState{InstalledTag: "v1.0.0", PendingRecords: []state.BinaryPendingRecord{old}}
-	if err := st.SaveBinary("tool", initial); err != nil {
-		t.Fatal(err)
-	}
-	stale, err := st.LoadBinary("tool")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := st.AcknowledgeBinaryRecords("tool", []state.BinaryPendingRecord{old}); err != nil {
-		t.Fatal(err)
-	}
-	next := state.BinaryPendingRecord{OpID: "next", Step: "ready", SHA256: "other", Payload: json.RawMessage(`{"new":true}`)}
-	stale.InstalledTag = "v1.1.0"
-	if err := st.SaveBinaryTransition("tool", stale, []state.BinaryPendingRecord{next, next}); err != nil {
-		t.Fatal(err)
-	}
-	got, err := st.LoadBinary("tool")
-	if err != nil || got.InstalledTag != "v1.1.0" || len(got.PendingRecords) != 1 || got.PendingRecords[0].OpID != next.OpID || string(got.PendingRecords[0].Payload) != string(next.Payload) {
-		t.Fatalf("state transition resurrected or duplicated a record: %+v, %v", got, err)
-	}
-}

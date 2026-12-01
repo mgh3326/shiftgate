@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -333,18 +334,12 @@ func TestBinaryUnitRollbackRecordsEachFailedStep(t *testing.T) {
 	flag := filepath.Join(filepath.Dir(f.path), "reject-ready")
 	f.write(flag, "", 0o600)
 	f.tracedUnit(fmt.Sprintf("ready:forward|health:rollback) exit 6;; ready:rollback) [ ! -e %q ] || exit 6;;", flag))
-	f.blockUnitRecords()
 	f.follow(3, "", "")
-	f.assertUnitRollbackCursor(unitReady)
 	if err := os.Remove(flag); err != nil {
 		t.Fatal(err)
 	}
 	f.recoverUnit(3)
 	f.recoverUnit(3)
-	f.pendingUnitRecords("forward/ready", "rollback/ready", "rollback/health")
-	f.unblockUnitRecords()
-	f.recoverUnit(3)
-	f.pendingUnitRecords()
 	f.assertFailedUnitRecord("9", "ready")
 	f.assertFailedUnitRecord("rollback_health", "ready")
 	f.assertFailedUnitRecord("rollback_health", "health")
@@ -404,37 +399,6 @@ func TestBinaryUnitRollbackKeepsLegacyForwardRecord(t *testing.T) {
 	}
 }
 
-func TestBinaryUnitRollbackRetriesOtherQueuedPayload(t *testing.T) {
-	f := newReleaseFixture(t)
-	f.old()
-	f.tracedUnit("ready:forward|ready:rollback) exit 6;;")
-	if err := os.Remove(f.ready); err != nil {
-		t.Fatal(err)
-	}
-	f.follow(3, "", "")
-	st := f.state()
-	entries, err := os.ReadDir(f.gate.recordDir("tool"))
-	if err != nil || len(entries) != 2 || len(st.PendingRecords) != 0 {
-		t.Fatalf("want two queue files and no state entries: %v, %v, %+v", entries, err, st.PendingRecords)
-	}
-	// Emulate a crash after one file was queued but before its state entry
-	// was removed. The other file remains independently eligible.
-	path := filepath.Join(f.gate.recordDir("tool"), entries[0].Name())
-	payload := []byte(f.read(path))
-	r := binaryRun{Gate: f.gate, bin: f.gate.Cfg.Binary("tool"), cur: st}
-	r.addPendingBinaryRecord(st.Pending.OpID, "replay", payload)
-	if err := r.save(); err != nil {
-		t.Fatal(err)
-	}
-	f.write(f.ready, "", 0o600)
-	f.recoverUnit(3)
-	if lines := f.recordLines(); len(lines) != 2 {
-		t.Fatalf("want each queued payload delivered once, got %q", lines)
-	}
-	f.assertFailedUnitRecord("9", "ready")
-	f.assertFailedUnitRecord("rollback_health", "ready")
-}
-
 func (f *releaseFixture) blockUnitRecords() {
 	f.t.Helper()
 	queue := f.gate.recordDir("tool")
@@ -447,82 +411,6 @@ func (f *releaseFixture) blockUnitRecords() {
 	}
 }
 
-func (f *releaseFixture) unblockUnitRecords() {
-	f.t.Helper()
-	if err := os.Remove(f.gate.recordDir("tool")); err != nil {
-		f.t.Fatal(err)
-	}
-	f.write(f.ready, "", 0o600)
-}
-
-func (f *releaseFixture) pendingUnitRecords(steps ...string) []string {
-	f.t.Helper()
-	// Inspect the persisted wire shape independently of the state's Go type.
-	var stateFile struct {
-		Pending []struct {
-			OpID    string          `json:"op_id"`
-			Step    string          `json:"step"`
-			SHA256  string          `json:"sha256"`
-			Payload json.RawMessage `json:"payload"`
-		} `json:"pending_records"`
-	}
-	raw := f.read(f.gate.Store.Path("tool"))
-	if err := json.Unmarshal([]byte(raw), &stateFile); err != nil || len(stateFile.Pending) != len(steps) {
-		f.t.Fatalf("want pending steps %v: %+v, %v", steps, stateFile.Pending, err)
-	}
-	var payloads []string
-	for i, entry := range stateFile.Pending {
-		if entry.OpID == "" || entry.Step != steps[i] || entry.SHA256 != testSum(string(entry.Payload)) {
-			f.t.Fatalf("unexpected pending entry: %+v", entry)
-		}
-		payloads = append(payloads, string(entry.Payload))
-	}
-	return payloads
-}
-
-func TestBinaryUnitRollbackKeepsRecordsWhenDeliveryUnavailable(t *testing.T) {
-	f := newReleaseFixture(t)
-	f.old()
-	original := f.read(f.path)
-	flag := filepath.Join(filepath.Dir(f.path), "reject-ready")
-	f.write(flag, "", 0o600)
-	f.tracedUnit(fmt.Sprintf("ready:forward) exit 6;; ready:rollback) [ ! -e %q ] || exit 6;;", flag))
-	f.blockUnitRecords()
-	f.follow(3, "", "")
-	if err := os.Remove(flag); err != nil {
-		t.Fatal(err)
-	}
-	f.recoverUnit(1)
-	f.assertUnitRestored(original, "health_failed")
-	saved := f.pendingUnitRecords("forward/ready", "rollback/ready")
-	f.unblockUnitRecords()
-	f.recoverUnit(0)
-	if lines := f.recordLines(); !slices.Equal(lines, saved) {
-		t.Fatalf("want exact saved failures, got %q", lines)
-	}
-	f.pendingUnitRecords()
-}
-
-func TestBinaryUnitRollbackReplaysAfterFailureRecordSaved(t *testing.T) {
-	f := newReleaseFixture(t)
-	f.old()
-	_, trace := f.tracedUnit("ready:forward|ready:rollback) exit 6;;")
-	f.interruptUnitAt("rollback_failure_saved")
-	saved := f.pendingUnitRecords("forward/ready", "rollback/ready")
-	if _, err := os.Stat(f.records); !os.IsNotExist(err) {
-		t.Fatalf("record ran before service returned: %v", err)
-	}
-	f.recoverUnit(3)
-	f.recoverUnit(3)
-	if log := f.read(trace); strings.Count(log, "restart rollback ") != 1 || strings.Count(log, "ready rollback ") != 3 {
-		t.Fatalf("unexpected service replay: %s", log)
-	}
-	if lines := f.recordLines(); !slices.Equal(lines, saved) {
-		t.Fatalf("want each saved payload once: %q", lines)
-	}
-	f.pendingUnitRecords()
-}
-
 func TestBinaryUnitRollbackRestartsWhileRecordsPathBlocked(t *testing.T) {
 	f := newReleaseFixture(t)
 	f.old()
@@ -530,27 +418,20 @@ func TestBinaryUnitRollbackRestartsWhileRecordsPathBlocked(t *testing.T) {
 	f.write(flag, "", 0o600)
 	_, trace := f.tracedUnit(fmt.Sprintf("ready:forward) exit 6;; restart:rollback) [ ! -e %q ] || exit 6;;", flag))
 	f.blockUnitRecords()
+	var log bytes.Buffer
+	f.gate.Log = &log
 	f.follow(3, "", "")
 	if err := os.Remove(flag); err != nil {
 		t.Fatal(err)
 	}
-	early := f.ready + "-early"
-	f.write(f.run, fmt.Sprintf(`#!/bin/sh
-grep -q 'health rollback ' %q || { touch %q; exit 17; }
-cat >> "$2"
-printf '\n' >> "$2"
-`, trace, early), 0o700)
 	f.recoverUnit(1)
 	f.assertInstalled("v1.0.0")
 	if log := f.read(trace); strings.Count(log, "restart rollback ") != 2 || !strings.Contains(log, "health rollback ") {
 		t.Fatalf("restart and health did not run after the failure: %s", log)
 	}
-	if _, err := os.Stat(early); !os.IsNotExist(err) {
-		t.Fatalf("record hook ran before lifecycle checks: %v", err)
+	if _, err := os.Stat(f.records); !os.IsNotExist(err) || strings.Count(log.String(), "drop record for op ") != 2 {
+		t.Fatalf("dropped records were retried or not logged: %v, %q", err, log.String())
 	}
-	f.assertFailedUnitRecord("9", "ready")
-	f.assertFailedUnitRecord("rollback_restart", "restart")
-	f.pendingUnitRecords()
 }
 
 func (f *releaseFixture) assertStoppedUnitRollback(step, failed string) {
@@ -800,9 +681,12 @@ func TestBinaryUnitRollbackRecheckTimeoutKeepsJournal(t *testing.T) {
 			}
 			if tc.legacy {
 				st := f.state()
-				st.Pending.RollbackRecordsJournaled = false
-				st.Pending.ForwardRecord = &state.BinarySavedRecord{Payload: st.PendingRecords[0].Payload}
-				st.PendingRecords = nil
+				r := binaryRun{Gate: f.gate, bin: b, cur: st}
+				var err error
+				st.Pending.Record, err = r.binaryRecordPayload(st.Pending, "failure", "9", "ready")
+				if err != nil {
+					t.Fatal(err)
+				}
 				if err := f.gate.Store.SaveBinary("tool", st); err != nil {
 					t.Fatal(err)
 				}
@@ -841,89 +725,6 @@ func TestBinaryUnitRollbackRecheckTimeoutKeepsJournal(t *testing.T) {
 	}
 }
 
-func TestBinaryUnitRecordDrainReleasesLifecycleLocks(t *testing.T) {
-	for _, idle := range []bool{true, false} {
-		t.Run(fmt.Sprintf("idle_recover=%t", idle), func(t *testing.T) {
-			f := newReleaseFixture(t)
-			f.old()
-			b, _ := f.tracedUnit("")
-			if idle {
-				f.blockUnitRecords()
-				f.follow(0, FollowDeployed, "")
-				if len(f.state().Kept) == 0 {
-					t.Fatal("idle recovery must have a kept build to check")
-				}
-				f.unblockUnitRecords()
-			}
-			f.release("v1.2.0", binaryScript("v1.2.0"))
-			dir := filepath.Dir(f.path)
-			other := *b
-			other.Name, other.Layout.File, other.Unit, other.Restart, other.Hooks, other.Record =
-				"other", filepath.Join(dir, "other"), nil, nil, config.BinaryHooks{}, true
-			f.gate.Cfg.Binaries = append(f.gate.Cfg.Binaries, &other)
-			f.gate.HostLockWait = time.Millisecond
-			entered, release := filepath.Join(dir, "recorder-entered"), filepath.Join(dir, "recorder-release")
-			f.write(f.run, fmt.Sprintf(`#!/bin/sh
-touch %q
-while [ ! -e %q ]; do sleep 0.02; done
-cat >> "$2"
-printf '\n' >> "$2"
-`, entered, release), 0o700)
-			done := make(chan error, 1)
-			go func() {
-				var err error
-				if idle {
-					_, err = f.gate.RecoverBinary(t.Context(), "tool")
-				} else {
-					_, err = f.gate.FollowBinary(t.Context(), "tool")
-				}
-				done <- err
-			}()
-			finished := false
-			defer func() {
-				f.write(release, "", 0o600)
-				if !finished {
-					<-done
-				}
-			}()
-			for deadline := time.Now().Add(10 * time.Second); ; {
-				if _, err := os.Stat(entered); err == nil {
-					break
-				}
-				select {
-				case err := <-done:
-					finished = true
-					t.Fatalf("operation returned before recorder entered: %v", err)
-				default:
-				}
-				if time.Now().After(deadline) {
-					t.Fatal("recorder never entered")
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
-			if _, err := f.gate.DeployBinary(t.Context(), "other", "v1.2.0"); err != nil {
-				t.Fatalf("another binary could not deploy while recorder was blocked: %v", err)
-			}
-			if _, err := f.gate.DeployBinary(t.Context(), "tool", "v1.2.0"); err != nil {
-				t.Fatalf("same binary could not deploy while recorder was blocked: %v", err)
-			}
-			f.write(release, "", 0o600)
-			err := <-done
-			finished = true
-			if err != nil {
-				t.Fatal(err)
-			}
-			f.assertInstalled("v1.2.0")
-			f.pendingUnitRecords("success/")
-			f.recoverUnit(0)
-			f.pendingUnitRecords()
-			if lines := f.recordLines(); len(lines) != 2 {
-				t.Fatalf("expected two deliveries across both drains: %q", lines)
-			}
-		})
-	}
-}
-
 func TestBinaryUnitRollbackRejectsUnavailableHealthCursor(t *testing.T) {
 	for _, removeUnit := range []bool{false, true} {
 		t.Run(fmt.Sprintf("remove_unit=%t", removeUnit), func(t *testing.T) {
@@ -955,14 +756,14 @@ func TestBinaryUnitRollbackFinalizingReplay(t *testing.T) {
 	_, trace := f.tracedUnit("ready:forward) exit 6;;")
 	f.interruptUnitAt(binaryCheckpoint(state.BinaryRollbackFinalizing))
 	s := f.state()
-	if s.Pending == nil || s.Pending.Phase != state.BinaryRollbackFinalizing || len(s.PendingRecords) != 1 ||
+	if s.Pending == nil || s.Pending.Phase != state.BinaryRollbackFinalizing || len(s.Pending.Record) == 0 ||
 		s.InstalledTag != "v1.0.0" || s.Hold == nil || s.Hold.Tag != f.latest {
 		t.Fatalf("finalizing state did not commit atomically: %+v", s)
 	}
 	if _, err := os.Stat(f.records); !os.IsNotExist(err) {
 		t.Fatalf("record ran before finalizing: %v", err)
 	}
-	saved, log := string(s.PendingRecords[0].Payload), f.read(trace)
+	saved, log := string(s.Pending.Record), f.read(trace)
 	if err := os.Remove(f.ready); err != nil {
 		t.Fatal(err)
 	}
@@ -977,6 +778,135 @@ func TestBinaryUnitRollbackFinalizingReplay(t *testing.T) {
 	f.assertFailedUnitRecord("9", "ready")
 	if f.recordLines()[0] != saved || f.read(trace) != log {
 		t.Fatal("finalization replay changed the payload or reran unit hooks")
+	}
+}
+
+func TestBinaryUnitRollbackFinalizingDropsRecordAfterBothFail(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.old()
+	f.tracedUnit("ready:forward) exit 6;;")
+	f.blockUnitRecords()
+	var log bytes.Buffer
+	f.gate.Log = &log
+	attempts := f.ready + "-attempts"
+	f.write(f.run, fmt.Sprintf("#!/bin/sh\necho attempt >> %q\nexit 7\n", attempts), 0o700)
+	f.interruptUnitAt(binaryCheckpoint(state.BinaryRollbackFinalizing))
+	f.recoverUnit(1)
+	f.assertInstalled("v1.0.0")
+	if got := f.read(attempts); got != "attempt\n" || strings.Count(log.String(), "drop record for op ") != 1 {
+		t.Fatalf("want one attempt and one drop message: %q, %q", got, log.String())
+	}
+	if err := os.Remove(f.gate.recordDir("tool")); err != nil {
+		t.Fatal(err)
+	}
+	f.recoverUnit(0)
+	if got := f.read(attempts); got != "attempt\n" {
+		t.Fatalf("dropped record was attempted again: %q", got)
+	}
+}
+
+func TestBinaryUnitRollbackFinalizingDeliversDuringOlderQueueRetry(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.old()
+	f.tracedUnit("ready:forward) exit 6;;")
+	if err := f.gate.Store.SaveBinary("tool", &state.BinaryState{}); err != nil {
+		t.Fatal(err)
+	}
+	dir := f.gate.recordDir("tool")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.write(filepath.Join(dir, "0123456789abcdef.json"), `{"older":true}`, 0o600)
+	entered, release := f.ready+"-entered", f.ready+"-release"
+	f.write(f.run, fmt.Sprintf(`#!/bin/sh
+payload=$(cat)
+case "$payload" in
+  *'"older":true'*) touch %q; while [ ! -e %q ]; do sleep 0.02; done;;
+esac
+printf '%%s\n' "$payload" >> "$2"
+`, entered, release), 0o700)
+	wait := f.startRecordedRecovery(entered, release, 0)
+	defer wait()
+	f.interruptUnitAt(binaryCheckpoint(state.BinaryRollbackFinalizing))
+	f.recoverUnit(1)
+	f.assertInstalled("v1.0.0")
+	f.assertFailedUnitRecord("9", "ready") // The older hook has not returned.
+}
+
+func TestBinaryUnitRollbackFinalizingClaimsOneRecordAttempt(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.old()
+	f.tracedUnit(`ready:forward) [ "$version" != v1.1.0 ] || exit 6;;`)
+	f.release("v1.2.0", binaryScript("v1.2.0"))
+	f.interruptUnitAt(binaryCheckpoint(state.BinaryRollbackFinalizing))
+	entered, release := f.ready+"-entered", f.ready+"-release"
+	attempts := f.ready + "-attempts"
+	f.write(f.run, fmt.Sprintf(`#!/bin/sh
+payload=$(cat)
+case "$payload" in
+  *'"result":"failure"'*)
+    echo attempt >> %q
+    touch %q
+    while [ ! -e %q ]; do sleep 0.02; done;;
+esac
+printf '%%s\n' "$payload" >> "$2"
+`, attempts, entered, release), 0o700)
+	staged, continueDeploy := make(chan struct{}), make(chan struct{})
+	allowDeploy := sync.OnceFunc(func() { close(continueDeploy) })
+	f.gate.binaryCheckpoint = func(point binaryCheckpoint) {
+		if point == checkpointStaging {
+			close(staged)
+			<-continueDeploy
+		}
+	}
+	defer allowDeploy()
+	wait := f.startRecordedRecovery(entered, release, 1)
+	f.recoverUnit(1) // A competing recover can clear but cannot repeat the claimed attempt.
+	deployed := make(chan error, 1)
+	go func() {
+		_, err := f.gate.DeployBinary(t.Context(), "tool", "v1.2.0")
+		deployed <- err
+	}()
+	select {
+	case <-staged:
+	case err := <-deployed:
+		t.Fatalf("later deploy did not reach staging: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("later deploy did not stage while the recorder was active")
+	}
+	wait() // The newer deployment still owns the service lock and journal.
+	allowDeploy()
+	if err := <-deployed; err != nil {
+		t.Fatalf("later deploy while the recorder was active: %v", err)
+	}
+	f.assertInstalled("v1.2.0")
+	if got := f.read(attempts); got != "attempt\n" {
+		t.Fatalf("wanted one failure-record attempt, got %q", got)
+	}
+}
+
+func (f *releaseFixture) startRecordedRecovery(entered, release string, code int) func() {
+	f.t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.gate.RecoverBinary(f.t.Context(), "tool")
+		done <- err
+	}()
+	wait := sync.OnceFunc(func() {
+		f.write(release, "", 0o600)
+		if err := <-done; ExitCode(err) != code {
+			f.t.Errorf("recorded recovery = %v, want exit %d", err, code)
+		}
+	})
+	f.t.Cleanup(wait)
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		if _, err := os.Stat(entered); err == nil {
+			return wait
+		}
+		if time.Now().After(deadline) {
+			f.t.Fatal("recorder never entered")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

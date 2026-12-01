@@ -39,12 +39,18 @@ const (
 
 type binaryRun struct {
 	*Gate
-	bin          *config.Binary
-	cur          *state.BinaryState
-	path         string
-	root         installDirectory
-	lock, host   *state.Lock
-	addedRecords []state.BinaryPendingRecord
+	bin        *config.Binary
+	cur        *state.BinaryState
+	path       string
+	root       installDirectory
+	lock, host *state.Lock
+	records    []binaryRecordAttempt
+	finalizeOp string
+}
+
+type binaryRecordAttempt struct {
+	opID    string
+	payload json.RawMessage
 }
 
 func (g *Gate) beginBinary(name string) (*binaryRun, *state.Lock, error) {
@@ -66,13 +72,7 @@ func (g *Gate) beginBinary(name string) (*binaryRun, *state.Lock, error) {
 	return &binaryRun{Gate: g, bin: bin, cur: cur, path: bin.Layout.File, lock: lock}, lock, nil
 }
 
-func (r *binaryRun) save() error {
-	if err := r.Store.SaveBinaryTransition(r.bin.Name, r.cur, r.addedRecords); err != nil {
-		return err
-	}
-	r.addedRecords = nil
-	return nil
-}
+func (r *binaryRun) save() error { return r.Store.SaveBinary(r.bin.Name, r.cur) }
 
 func (r *binaryRun) result(action, tag, reason string) *BinaryResult {
 	return &BinaryResult{Name: r.bin.Name, Action: action, Tag: tag, Reason: reason}
@@ -180,21 +180,62 @@ func (g *Gate) runBinary(ctx context.Context, name, op, tag string) (*BinaryResu
 }
 
 func (g *Gate) runLockedBinary(ctx context.Context, name string, run func(*binaryRun) (*BinaryResult, error)) (*BinaryResult, error) {
-	unit := false
+	r, lock, err := g.beginBinary(name)
+	if err != nil {
+		return nil, err
+	}
 	result, err := func() (*BinaryResult, error) {
-		r, lock, err := g.beginBinary(name)
-		if err != nil {
-			return nil, err
-		}
 		defer lock.Unlock()
 		defer func() { r.host.Unlock() }()
-		unit = r.bin.Unit != nil
 		return run(r)
 	}()
-	if unit {
-		g.deliverPendingBinaryRecords(ctx, name)
+	if r.bin.Unit == nil {
+		return result, err
+	}
+	ctx = context.WithoutCancel(ctx)
+	if len(r.records) == 0 {
+		pendingOp := ""
+		if p := r.cur.Pending; p != nil && !p.RecordHandled {
+			pendingOp = p.OpID
+		}
+		g.retryRecords(ctx, name, pendingOp, nil)
+	}
+	for _, record := range r.records {
+		if err := g.deliverOrKeepRecord(ctx, name, record.opID, record.payload); err != nil {
+			r.logf("%s: drop record for op %s: %v", name, record.opID, err)
+		}
+	}
+	if r.finalizeOp != "" {
+		if clearErr := g.clearBinaryFinalization(name, r.finalizeOp); clearErr != nil {
+			return nil, r.recoveryError("clear intent after record attempt: %v", clearErr)
+		}
 	}
 	return result, err
+}
+
+func (g *Gate) clearBinaryFinalization(name, opID string) error {
+	r, lock, err := g.beginBinary(name)
+	if errors.Is(err, state.ErrLocked) {
+		// Another recover may already have cleared the claim and let a
+		// later operation take the lock. It now owns the journal.
+		cur, loadErr := g.Store.LoadBinary(name)
+		if loadErr == nil && !isClaimedBinaryFinalization(cur.Pending, opID) {
+			return nil
+		}
+	}
+	if err != nil {
+		return err
+	}
+	defer lock.Unlock()
+	if !isClaimedBinaryFinalization(r.cur.Pending, opID) {
+		return nil
+	}
+	r.cur.Pending = nil
+	return r.save()
+}
+
+func isClaimedBinaryFinalization(p *state.BinaryIntent, opID string) bool {
+	return p != nil && p.OpID == opID && p.Phase == state.BinaryRollbackFinalizing && p.RecordHandled
 }
 
 func (r *binaryRun) runBinary(ctx context.Context, op, tag string) (*BinaryResult, error) {
@@ -550,16 +591,12 @@ func (r *binaryRun) recoveryError(format string, args ...any) error {
 
 func (r *binaryRun) prepareRecord(p *state.BinaryIntent, outcome, reason, step, stepName string) error {
 	r.cur.LastOp = &state.BinaryOp{OpID: p.OpID, Op: p.Op, Tag: p.Tag, Result: outcome, Reason: reason}
-	if len(p.Record) == 0 {
+	if len(p.Record) == 0 && !p.RecordHandled {
 		payload, err := r.binaryRecordPayload(p, outcome, step, stepName)
 		if err != nil {
 			return err
 		}
-		if r.bin.Unit == nil {
-			p.Record = payload
-		} else {
-			r.addPendingBinaryRecord(p.OpID, outcome+"/"+stepName, payload)
-		}
+		p.Record = payload
 	}
 	return r.saveIntent(p)
 }
@@ -619,17 +656,29 @@ func (r *binaryRun) finish(ctx context.Context, p *state.BinaryIntent) error {
 		}
 	}
 	r.removeDownload(p)
-	if !p.RecordHandled {
-		if r.bin.Unit != nil {
-			// Migrate records saved in finalizing intents by an older build.
-			r.addPendingBinaryRecord(p.OpID, "finalizing", p.Record)
-		} else if err := r.deliverOrKeepRecord(context.WithoutCancel(ctx), r.bin.Name, p.OpID, p.Record, r); err != nil {
+	attempt := !p.RecordHandled && len(p.Record) != 0
+	if attempt && r.bin.Unit != nil && p.Phase == state.BinaryRollbackFinalizing {
+		// Claim the saved R7 attempt before releasing the service lock.
+		// Recovery can clear a claimed intent without sending it again.
+		p.RecordHandled = true
+		if err := r.saveIntent(p); err != nil {
+			return err
+		}
+		r.records = append(r.records, binaryRecordAttempt{opID: p.OpID, payload: p.Record})
+		r.finalizeOp = p.OpID
+		return nil
+	}
+	if attempt && r.bin.Unit == nil {
+		if err := r.deliverOrKeepRecord(context.WithoutCancel(ctx), r.bin.Name, p.OpID, p.Record, r); err != nil {
 			return r.recoveryError("persist failed record delivery: %v", err)
 		}
 	}
 	r.cur.Pending = nil
 	if err := r.save(); err != nil {
 		return r.recoveryError("clear intent: %v", err)
+	}
+	if attempt && r.bin.Unit != nil {
+		r.records = append(r.records, binaryRecordAttempt{opID: p.OpID, payload: p.Record})
 	}
 	return nil
 }

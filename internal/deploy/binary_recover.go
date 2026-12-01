@@ -39,7 +39,7 @@ func (r *binaryRun) recoverBinary(ctx context.Context) (*BinaryResult, error) {
 		}
 	}
 	if r.bin.Unit == nil {
-		if p != nil && p.Phase == state.BinaryRollingBack && (p.RollbackRecordsJournaled || p.FailedStep != "") {
+		if p != nil && p.Phase == state.BinaryRollingBack && p.FailedStep != "" {
 			return nil, r.recoveryError("saved rollback step %s requires unit", p.RollbackStep)
 		}
 		pendingOp := ""
