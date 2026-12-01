@@ -85,13 +85,13 @@ case "$name" in
 		if [ -f "$dir/delay-pid" ]; then touch "$dir/pid-not-yet"; fi ;;
 	ready)
 		[ "$1" = tool.service ]
-		if [ -f "$dir/ready-$phase" ]; then exit "$(cat "$dir/ready-$phase")"; fi
-		if [ -f "$dir/slow-ready" ] && [ "$phase" = forward ]; then exec /bin/sleep 30; fi ;;
+		if [ -f "$dir/ready-$phase" ]; then exit "$(cat "$dir/ready-$phase")"; fi ;;
 	after_ready)
 		exit 7 ;;
 	health)
 		[ "$1" = "$(cat "$dir/pid")" ]
 		printf 'checked|%%s|%%s\n' "$phase" "$1" >> "$dir/calls"
+		if [ -f "$dir/slow-health" ] && [ "$phase" = forward ]; then exec /bin/sleep 60; fi
 		if [ -f "$dir/change-pid" ] && [ "$phase" = forward ]; then
 			echo 499 > "$dir/pid"
 		fi ;;
@@ -384,15 +384,25 @@ func TestBinaryUnitRecover(t *testing.T) {
 	}
 }
 
-func TestBinaryUnitHookTimeout(t *testing.T) {
+func TestBinaryUnitWindowTimeoutAllowsRollback(t *testing.T) {
+	t.Parallel()
 	u := newUnitFixture(t)
-	u.flag("slow-ready", "")
-	timeout := config.Duration(5 * time.Second)
+	u.enableHealth()
+	u.flag("slow-health", "")
+	timeout := config.Duration(15 * time.Second)
 	u.gate.Cfg.Binary("tool").Timeout = &timeout
 	u.follow(1, "", "")
 	u.assertInstalled("v1.0.0")
-	u.assertUnitRecord("failure", "9", "ready")
-	if !strings.Contains(u.log.String(), "hook ready: rc -1") {
-		t.Fatalf("missing deadline in hook log: %q", u.log.String())
+	if hold := u.state().Hold; hold == nil || hold.Reason != "health_failed" {
+		t.Fatalf("hold = %+v", hold)
+	}
+	id := u.assertUnitRecord("failure", "9", "health")
+	u.assertHooks(id, "preflight/forward", "gate/forward", "gate/forward", "restart/forward", "ready/forward",
+		"after_ready/forward", "restart/rollback", "ready/rollback")
+	if log := u.log.String(); !strings.Contains(log, "hook health: rc -1") || !strings.Contains(log, "hook health: rc 0") {
+		t.Fatalf("missing forward deadline or passing rollback health in hook log: %q", log)
+	}
+	if strings.Count(u.read(u.calls), "checked|rollback|") < 2 {
+		t.Fatalf("missing rollback window: %s", u.read(u.calls))
 	}
 }
