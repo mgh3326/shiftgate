@@ -77,6 +77,8 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 	switch p.Phase {
 	case state.BinaryStaging:
 		return nil, r.finishFailure(ctx, p, "interrupted", "7", "staging", errors.New("staging interrupted"))
+	case state.BinaryGateRefused:
+		return r.finishGateRefusal(p)
 	case state.BinaryStarting:
 		sum, err := (binaryFiles{path: p.InstallPath, dir: r.root}).digest(p.InstallPath)
 		if err != nil {
@@ -179,14 +181,14 @@ func (r *binaryRun) resumeRollback(ctx context.Context, p *state.BinaryIntent) e
 	switch p.RollbackStep {
 	case "restore":
 		r.checkpoint(checkpointRollbackRestore)
+		if r.bin.Unit != nil && p.Previous == nil {
+			return r.rollbackFailure(ctx, p, errors.New("no previous binary to restart"))
+		}
 		if err := r.restorePrevious(ctx, p); err != nil {
 			return r.rollbackFailure(ctx, p, err)
 		}
 		if r.bin.Unit == nil {
 			break
-		}
-		if p.Previous == nil {
-			return r.rollbackFailure(ctx, p, errors.New("no previous binary to restart"))
 		}
 		p.RollbackStep = "restart"
 		if err := r.saveIntent(p); err != nil {
@@ -198,8 +200,22 @@ func (r *binaryRun) resumeRollback(ctx context.Context, p *state.BinaryIntent) e
 			return r.recoveryError("unit missing for rollback restart")
 		}
 		r.checkpoint(checkpointRollbackRestart)
-		if err := r.restartUnit(ctx, p, "rollback"); err != nil {
+		invocation, err := r.readUnitInvocation(ctx)
+		if err != nil {
 			return r.rollbackFailure(ctx, p, err)
+		}
+		alreadyRestarted := p.RestartInvocation != nil && invocation != "" && invocation != *p.RestartInvocation
+		if !alreadyRestarted {
+			p.RestartInvocation = &invocation
+			if err := r.saveIntent(p); err != nil {
+				return err
+			}
+			if err := r.restartUnit(ctx, p, "rollback"); err != nil {
+				// A reported failure must be retried even if it changed the invocation.
+				p.RestartInvocation = nil
+				return r.rollbackFailure(ctx, p, err)
+			}
+			r.checkpoint(checkpointRollbackRestarted)
 		}
 		p.RollbackStep = "health"
 		if err := r.saveIntent(p); err != nil {

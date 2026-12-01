@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -60,6 +61,16 @@ func (r *binaryRun) gateResult(p *state.BinaryIntent, e *binaryGateRefusal) (*Bi
 	return nil, fail(CodeFailed, "%s: %v", r.bin.Name, e)
 }
 
+func (r *binaryRun) finishGateRefusal(p *state.BinaryIntent) (*BinaryResult, error) {
+	if p.GateExitCode == 0 {
+		return nil, r.recoveryError("gate refusal is missing an exit code")
+	}
+	if err := r.abandonStage(p); err != nil {
+		return nil, err
+	}
+	return r.gateResult(p, &binaryGateRefusal{rc: p.GateExitCode})
+}
+
 func (r *binaryRun) abandonStage(p *state.BinaryIntent) error {
 	// A backup published by this attempt has the inode of its journaled
 	// work file. Previously kept copies have no BackupWork in this intent.
@@ -67,6 +78,7 @@ func (r *binaryRun) abandonStage(p *state.BinaryIntent) error {
 		if err := r.removeOwnedWork(&state.BinaryWork{Path: p.Previous.Path, Inode: p.BackupWork.Inode}); err != nil {
 			return r.recoveryError("remove this attempt's kept copy: %v", err)
 		}
+		r.checkpoint(checkpointGateBackupRemoved)
 	}
 	for _, work := range []*state.BinaryWork{p.Staged, p.BackupWork} {
 		if err := r.removeOwnedWork(work); err != nil {
@@ -117,6 +129,33 @@ type binaryUnitStatus struct {
 }
 
 func (r *binaryRun) readUnit(ctx context.Context) (binaryUnitStatus, error) {
+	out, err := r.systemctlShow(ctx, "-p", "ActiveState", "-p", "MainPID")
+	if err != nil {
+		return binaryUnitStatus{}, err
+	}
+	return parseBinaryUnit(out)
+}
+
+func (r *binaryRun) readUnitInvocation(ctx context.Context) (string, error) {
+	// InvocationID identifies the service activation even when Linux reuses a PID.
+	out, err := r.systemctlShow(ctx, "-p", "InvocationID", "--all")
+	if err != nil {
+		return "", err
+	}
+	id, ok := strings.CutPrefix(strings.TrimSpace(out), "InvocationID=")
+	if !ok {
+		return "", errors.New("systemctl show did not return InvocationID")
+	}
+	if id == "" || id == "00000000000000000000000000000000" {
+		return "", nil
+	}
+	if decoded, err := hex.DecodeString(id); err != nil || len(decoded) != 16 {
+		return "", errors.New("systemctl show returned an invalid InvocationID")
+	}
+	return strings.ToLower(id), nil
+}
+
+func (r *binaryRun) systemctlShow(ctx context.Context, properties ...string) (string, error) {
 	systemctl := r.Systemctl
 	if systemctl == "" {
 		systemctl = "systemctl"
@@ -125,18 +164,19 @@ func (r *binaryRun) readUnit(ctx context.Context) (binaryUnitStatus, error) {
 	if r.bin.Unit.Scope == "user" {
 		args = append(args, "--user")
 	}
-	args = append(args, "show", r.bin.Unit.Name, "-p", "ActiveState", "-p", "MainPID")
+	args = append(args, "show", r.bin.Unit.Name)
+	args = append(args, properties...)
 	cmd := exec.CommandContext(ctx, systemctl, args...)
 	cmd.WaitDelay = time.Second
 	var out versionOutput
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
-		return binaryUnitStatus{}, fmt.Errorf("systemctl show: %w", err)
+		return "", fmt.Errorf("systemctl show: %w", err)
 	}
 	if out.truncated {
-		return binaryUnitStatus{}, errors.New("systemctl show output exceeded 64 KiB")
+		return "", errors.New("systemctl show output exceeded 64 KiB")
 	}
-	return parseBinaryUnit(out.text.String())
+	return out.text.String(), nil
 }
 
 func parseBinaryUnit(output string) (binaryUnitStatus, error) {

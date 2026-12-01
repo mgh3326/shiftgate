@@ -378,10 +378,12 @@ resumes it. See [the release-binary design](docs/release-binary-follow.md)
 for state and recovery details.
 
 For a systemd service, set `unit.name`, `unit.scope` (`user` or `system`), and
-an explicit `restart` argv. Shiftgate pins the unit's MainPID before running
+an explicit `restart` argv. The install path must already contain a binary
+that Shiftgate can use for rollback. Shiftgate pins the unit's MainPID before running
 `hooks.ready` once and checks the PID again afterward. Optional
 `hooks.after_ready` logs its exit code. If `hooks.health` is configured,
-`health_window` requires a duration of 10s–30m and an interval of at least 1s.
+`health_window` requires a duration of 10s–30m that is shorter than `timeout`
+and an interval of at least 1s.
 Throughout that window the unit must stay active with the pinned PID and
 each health check must pass. A restart or verification failure rolls back to
 the previous binary and verifies it.

@@ -54,6 +54,7 @@ type BinaryPhase string
 const (
 	BinaryStaging            BinaryPhase = "staging"
 	BinaryStarting           BinaryPhase = "starting"
+	BinaryGateRefused        BinaryPhase = "gate_refused"
 	BinaryVerifying          BinaryPhase = "verifying"
 	BinaryFinalizing         BinaryPhase = "finalizing"
 	BinaryRollbackFinalizing BinaryPhase = "rollback_finalizing"
@@ -69,23 +70,25 @@ type BinaryFailure struct {
 }
 
 type BinaryIntent struct {
-	OpID           string          `json:"op_id"`
-	Op             string          `json:"op"`
-	Tag            string          `json:"tag"`
-	Phase          BinaryPhase     `json:"phase"`
-	InstallPath    string          `json:"install_path"`
-	CreatedTarget  bool            `json:"created_target"`
-	Staged         *BinaryWork     `json:"staged,omitempty"`
-	StagedComplete bool            `json:"staged_complete"`
-	BackupWork     *BinaryWork     `json:"backup_work,omitempty"`
-	RestoreFrom    *BinaryInode    `json:"restore_from,omitempty"`
-	SwitchComplete bool            `json:"switch_complete,omitempty"`
-	Failure        *BinaryFailure  `json:"failure,omitempty"`
-	RollbackStep   string          `json:"rollback_step"`
-	Record         json.RawMessage `json:"record"`
-	RecordHandled  bool            `json:"record_handled,omitempty"`
-	Candidate      BinaryRelease   `json:"candidate"`
-	Previous       *BinaryRelease  `json:"previous,omitempty"`
+	OpID              string          `json:"op_id"`
+	Op                string          `json:"op"`
+	Tag               string          `json:"tag"`
+	Phase             BinaryPhase     `json:"phase"`
+	InstallPath       string          `json:"install_path"`
+	CreatedTarget     bool            `json:"created_target"`
+	Staged            *BinaryWork     `json:"staged,omitempty"`
+	StagedComplete    bool            `json:"staged_complete"`
+	BackupWork        *BinaryWork     `json:"backup_work,omitempty"`
+	RestoreFrom       *BinaryInode    `json:"restore_from,omitempty"`
+	SwitchComplete    bool            `json:"switch_complete,omitempty"`
+	GateExitCode      int             `json:"gate_exit_code,omitempty"`
+	RestartInvocation *string         `json:"restart_invocation,omitempty"`
+	Failure           *BinaryFailure  `json:"failure,omitempty"`
+	RollbackStep      string          `json:"rollback_step"`
+	Record            json.RawMessage `json:"record"`
+	RecordHandled     bool            `json:"record_handled,omitempty"`
+	Candidate         BinaryRelease   `json:"candidate"`
+	Previous          *BinaryRelease  `json:"previous,omitempty"`
 }
 
 type BinaryOp struct {

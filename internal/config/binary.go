@@ -198,6 +198,9 @@ func (b *Binary) validateLifecycle(where string, bad func(string, ...any)) {
 		if w.Duration.D() < 10*time.Second || w.Duration.D() > 30*time.Minute {
 			bad("%s: health_window.duration must be between 10s and 30m", where)
 		}
+		if b.Hooks.Health != nil && w.Duration.D() >= b.Timeout.D() {
+			bad("%s: health_window.duration must be shorter than timeout", where)
+		}
 		if w.Interval.D() < time.Second {
 			bad("%s: health_window.interval must be at least 1s", where)
 		}

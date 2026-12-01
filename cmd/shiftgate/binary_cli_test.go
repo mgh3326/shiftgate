@@ -74,6 +74,19 @@ func TestCLIBinaryConfigRefusals(t *testing.T) {
 	}
 }
 
+func TestCLIBinaryWindowCannotConsumeTimeout(t *testing.T) {
+	c := binaryCLI(t, binaryEntry+`
+    unit: {name: tool.service, scope: user}
+    restart: [/usr/bin/true]
+    hooks: {health: [/usr/bin/true, '{pid}']}
+    health_window: {duration: 10s, interval: 1s}
+    timeout: 10s
+`)
+	if code, out := c.run("status", "--json"); code != 78 || !strings.Contains(out, "health_window.duration must be shorter than timeout") {
+		t.Fatalf("status = %d, %q, want an impossible-window config error", code, out)
+	}
+}
+
 func TestCLIBinaryCommands(t *testing.T) {
 	c := binaryCLI(t, binaryEntry)
 	for _, tc := range []struct {

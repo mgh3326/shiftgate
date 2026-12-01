@@ -29,6 +29,7 @@ func newUnitFixture(t *testing.T) *unitFixture {
 	dir := filepath.Dir(f.path)
 	u := &unitFixture{releaseFixture: f, dir: dir, calls: filepath.Join(dir, "calls")}
 	u.flag("pid", "400")
+	u.flag("invocation", "400")
 	u.flag("calls", "")
 	u.flag("scope", "user")
 	systemctl := filepath.Join(dir, "systemctl")
@@ -38,6 +39,10 @@ dir=%q
 if [ "$(cat "$dir/scope")" = user ]; then
 	[ "$1" = --user ]
 	shift
+fi
+if [ "$*" = "show tool.service -p InvocationID --all" ]; then
+	printf 'InvocationID=%%032x\n' "$(cat "$dir/invocation")"
+	exit
 fi
 [ "$*" = "show tool.service -p ActiveState -p MainPID" ]
 pid=$(cat "$dir/pid")
@@ -81,7 +86,10 @@ case "$name" in
 			rollback) [ "$("$installed")" = v1.0.0 ] ;;
 		esac
 		if [ -f "$dir/restart-$phase" ]; then exit "$(cat "$dir/restart-$phase")"; fi
-		echo "$(( $(cat "$dir/pid") + 1 ))" > "$dir/pid"
+		echo "$(( $(cat "$dir/invocation") + 1 ))" > "$dir/invocation"
+		if [ ! -f "$dir/reuse-pid" ]; then
+			echo "$(( $(cat "$dir/pid") + 1 ))" > "$dir/pid"
+		fi
 		if [ -f "$dir/delay-pid" ]; then touch "$dir/pid-not-yet"; fi ;;
 	ready)
 		[ "$1" = tool.service ]
@@ -249,6 +257,80 @@ func TestBinaryUnitGateRefusal(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBinaryUnitRequiresRollbackBaseline(t *testing.T) {
+	u := newUnitFixture(t)
+	if err := os.Remove(u.path); err != nil {
+		t.Fatal(err)
+	}
+	bin := u.gate.Cfg.Binary("tool")
+	bin.Hooks.Preflight, bin.Hooks.Gate = nil, nil
+	u.flag("ready-forward", "9")
+	_, err := u.gate.FollowBinary(t.Context(), "tool")
+	if ExitCode(err) != 1 || !strings.Contains(err.Error(), "no installed binary to roll back to") {
+		t.Fatalf("follow without a rollback baseline = %v (exit %d)", err, ExitCode(err))
+	}
+	if u.requests.Load() != 0 || u.read(u.calls) != "" {
+		t.Fatal("missing baseline reached GitHub or the service")
+	}
+	for _, path := range []string{u.path, u.records, u.gate.Store.Path("tool")} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("no-baseline refusal left %s: %v", path, err)
+		}
+	}
+}
+
+func TestBinaryUnitRecoverGateRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		rc   string
+		code int
+	}{{"3", 0}, {"1", 1}} {
+		t.Run(tc.rc, func(t *testing.T) {
+			u := newUnitFixture(t)
+			u.flag("gate-late", tc.rc)
+			crashBinaryAt(t, u.releaseFixture, checkpointGateBackupRemoved)
+			u.follow(3, "", "")
+			calls := u.read(u.calls)
+			result, err := u.gate.RecoverBinary(t.Context(), "tool")
+			if ExitCode(err) != tc.code || (tc.code == 0 && (result == nil || result.Action != FollowWaiting || result.Reason != "gate")) {
+				t.Fatalf("recover after gate rc %s = %+v, %v (exit %d)", tc.rc, result, err, ExitCode(err))
+			}
+			u.assertInstalled("v1.0.0")
+			if state := u.state(); state.Hold != nil || state.LastOp != nil || len(state.Kept) != 0 {
+				t.Fatalf("gate recovery changed state: %+v", state)
+			}
+			if u.read(u.calls) != calls {
+				t.Fatal("gate cleanup replay ran unit hooks")
+			}
+			for _, path := range []string{u.keptPath("v1.0.0"), u.records} {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Fatalf("gate cleanup left %s: %v", path, err)
+				}
+			}
+			if matches, err := filepath.Glob(filepath.Join(u.dir, config.BinaryWorkPrefix(u.path)+"*")); err != nil || len(matches) != 0 {
+				t.Fatalf("gate cleanup left staged work: %v, %v", matches, err)
+			}
+		})
+	}
+}
+
+func TestBinaryUnitRecoverCompletedRollbackRestart(t *testing.T) {
+	u := newUnitFixture(t)
+	u.flag("ready-forward", "9")
+	u.flag("reuse-pid", "")
+	crashBinaryAt(t, u.releaseFixture, checkpointRollbackRestarted)
+	if u.read(filepath.Join(u.dir, "pid")) != "400" || strings.TrimSpace(u.read(filepath.Join(u.dir, "invocation"))) != "402" {
+		t.Fatal("fixture must preserve the PID while changing the service invocation")
+	}
+	u.follow(3, "", "")
+	if _, err := u.gate.RecoverBinary(t.Context(), "tool"); ExitCode(err) != 1 {
+		t.Fatalf("recover: %v", err)
+	}
+	u.assertInstalled("v1.0.0")
+	id := u.assertUnitRecord("failure", "9", "ready")
+	u.assertHooks(id, "preflight/forward", "gate/forward", "gate/forward", "restart/forward",
+		"ready/forward", "restart/rollback", "ready/rollback")
 }
 
 func TestBinaryUnitHealthRollback(t *testing.T) {

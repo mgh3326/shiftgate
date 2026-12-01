@@ -28,6 +28,8 @@ type binaryCheckpoint string
 const (
 	checkpointStaging            binaryCheckpoint = "staging"
 	checkpointStarting           binaryCheckpoint = "starting"
+	checkpointGateBackupRemoved  binaryCheckpoint = "gate_backup_removed"
+	checkpointRollbackRestarted  binaryCheckpoint = "rollback_restarted"
 	checkpointSwitched           binaryCheckpoint = "switched"
 	checkpointVerifying          binaryCheckpoint = "verifying"
 	checkpointRollbackRestore    binaryCheckpoint = "rollback_restore"
@@ -190,6 +192,9 @@ func (g *Gate) runBinary(ctx context.Context, name, op, tag string) (*BinaryResu
 	if err := r.adopt(ctx); err != nil {
 		return nil, err
 	}
+	if r.bin.Unit != nil && r.cur.InstalledTag == "" {
+		return nil, fail(CodeFailed, "%s: unit deployment has no installed binary to roll back to", name)
+	}
 
 	var candidate state.BinaryRelease
 	switch op {
@@ -304,10 +309,11 @@ func (r *binaryRun) install(ctx context.Context, p *state.BinaryIntent) (*Binary
 	switched, err := r.activate(ctx, f, p.Candidate.SHA256, p)
 	var refusal *binaryGateRefusal
 	if errors.As(err, &refusal) {
-		if err := r.abandonStage(p); err != nil {
+		p.Phase, p.GateExitCode = state.BinaryGateRefused, refusal.rc
+		if err := r.saveIntent(p); err != nil {
 			return nil, err
 		}
-		return r.gateResult(p, refusal)
+		return r.finishGateRefusal(p)
 	}
 	if err != nil && !switched {
 		return nil, r.startFailureBeforeSwitch(ctx, p, "start_failed", err)
