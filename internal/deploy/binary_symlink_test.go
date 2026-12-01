@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -268,4 +269,180 @@ func TestBinarySymlinkManualRollbackDistinguishesIdenticalTargets(t *testing.T) 
 		t.Fatal(err)
 	}
 	assertLinkTarget(t, f.path, oldLinkTarget)
+}
+
+func TestBinarySymlinkPruneProtectsOtherBinaryTargets(t *testing.T) {
+	f := newSymlinkFixture(t)
+	dir := filepath.Dir(f.path)
+	*f.gate.Cfg.Binary("tool").Keep = 0
+	active, previous, extra := "panewire-bbbb2222", "panewire-cccc3333", "panewire-dddd4444"
+	for _, name := range []string{active, previous, extra} {
+		f.write(filepath.Join(dir, name), binaryScript("v1.0.0"), 0o700)
+	}
+	other := *f.gate.Cfg.Binary("tool")
+	other.Name = "other"
+	layout := *other.Layout.Symlink
+	layout.Link = "panewire-other"
+	other.Layout.Symlink = &layout
+	f.gate.Cfg.Binaries = append(f.gate.Cfg.Binaries, &other)
+	if err := os.Symlink(active, other.Layout.Path()); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.gate.Store.SaveBinary(other.Name, &state.BinaryState{
+		InstalledTag: "v1.0.0", InstalledTarget: active,
+		Kept: []state.BinaryRelease{{Path: filepath.Join(dir, previous)}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.follow(0, FollowDeployed, "")
+	for _, name := range []string{active, previous} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Fatalf("prune lost other binary's target %s: %v", name, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, extra)); !os.IsNotExist(err) {
+		t.Fatalf("unprotected build was not pruned: %v", err)
+	}
+}
+
+func TestBinarySymlinkRedeployKeepsPreviousTarget(t *testing.T) {
+	f := newSymlinkFixture(t)
+	*f.gate.Cfg.Binary("tool").Keep = 0
+	f.follow(0, FollowDeployed, "")
+	if _, err := f.gate.DeployBinary(t.Context(), "tool", f.latest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.gate.RollbackBinary(t.Context(), "tool"); err != nil {
+		t.Fatal(err)
+	}
+	assertLinkTarget(t, f.path, oldLinkTarget)
+}
+
+func TestBinarySymlinkRefusesNonExecutableReuse(t *testing.T) {
+	f := newSymlinkFixture(t)
+	f.latest = "v1.0.0"
+	f.follow(0, FollowUpToDate, "")
+	f.latest = "v1.1.0"
+	target := filepath.Join(filepath.Dir(f.path), newLinkTarget)
+	f.write(target, f.assets[f.latest], 0o644)
+	// A valid version wrapper can read version metadata without executing
+	// the target, so successful version alone cannot verify its mode.
+	f.gate.Cfg.Binary("tool").Version = []string{"/usr/bin/grep", "-o", "v1.1.0", "{candidate}"}
+	f.follow(CodeFailed, "", "")
+	assertLinkTarget(t, f.path, oldLinkTarget)
+	if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("pre-existing target changed: %v, %v", info, err)
+	}
+}
+
+func TestBinarySymlinkPreservesStableEntryChangedByGate(t *testing.T) {
+	f := newSymlinkFixture(t)
+	dir := filepath.Dir(f.path)
+	hook, marker := filepath.Join(dir, "gate"), filepath.Join(dir, "gate-seen")
+	f.write(hook, fmt.Sprintf(`#!/bin/sh
+set -e
+if [ ! -e %q ]; then
+	touch %q
+	exit 0
+fi
+rm "$1"
+echo replacement > "$1"
+`, marker, marker), 0o700)
+	f.gate.Cfg.Binary("tool").Hooks.Gate = []string{hook, "{path}"}
+	f.follow(CodeFailed, "", "")
+	if f.read(f.path) != "replacement\n" {
+		t.Fatal("switch replaced the gate's stable entry")
+	}
+	if _, err := os.Stat(filepath.Join(dir, newLinkTarget)); !os.IsNotExist(err) {
+		t.Fatalf("owned stage was not removed: %v", err)
+	}
+	if f.state().Pending != nil {
+		t.Fatal("completed refusal left an open intent")
+	}
+}
+
+type linkCreateCheckpointDirectory struct {
+	installDirectory
+	checkpoint func()
+}
+
+func (d linkCreateCheckpointDirectory) Symlink(target, name string) error {
+	if err := d.installDirectory.Symlink(target, name); err != nil {
+		return err
+	}
+	d.checkpoint()
+	return nil
+}
+
+func TestBinarySymlinkRecoversNewPrivateLinkBeforeInodeJournal(t *testing.T) {
+	f := newSymlinkFixture(t)
+	const created = binaryCheckpoint("private_link_created")
+	f.gate.binaryOpenDir = func(path string) (installDirectory, error) {
+		dir, err := openInstallDirectory(path)
+		if err != nil {
+			return nil, err
+		}
+		return linkCreateCheckpointDirectory{dir, func() {
+			if f.gate.binaryCheckpoint != nil {
+				f.gate.binaryCheckpoint(created)
+			}
+		}}, nil
+	}
+	crashBinaryAt(t, f, created)
+	assertLinkTarget(t, f.path, oldLinkTarget)
+	glob := filepath.Join(filepath.Dir(f.path), config.BinaryWorkPrefix(f.path)+"*.link")
+	if links, err := filepath.Glob(glob); err != nil || len(links) != 1 {
+		t.Fatalf("private operation links at the crash = %v, %v", links, err)
+	}
+	if _, err := f.gate.RecoverBinary(t.Context(), "tool"); ExitCode(err) != CodeFailed {
+		t.Fatalf("recover: %v", err)
+	}
+	if links, err := filepath.Glob(glob); err != nil || len(links) != 0 {
+		t.Fatalf("private operation links after recover = %v, %v", links, err)
+	}
+	assertLinkTarget(t, f.path, oldLinkTarget)
+}
+
+func TestBinarySymlinkPublishesInitialLink(t *testing.T) {
+	f := newSymlinkFixture(t)
+	if err := os.Remove(f.path); err != nil {
+		t.Fatal(err)
+	}
+	f.follow(0, FollowDeployed, "")
+	assertLinkTarget(t, f.path, newLinkTarget)
+	if f.state().InstalledTarget != newLinkTarget {
+		t.Fatal("initial target was not committed")
+	}
+}
+
+func TestBinarySymlinkChecksPreviousLabelBeforeSwitch(t *testing.T) {
+	f := newSymlinkFixture(t)
+	dir := filepath.Dir(f.path)
+	f.write(filepath.Join(dir, "stat"), "#!/bin/sh\nprintf '%s\\n' custom-label\n", 0o700)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	f.gate.binaryRecheckOpen = func(_ context.Context, path string, root installDirectory) (binaryFiles, error) {
+		if filepath.Base(path) != oldLinkTarget {
+			t.Fatalf("rollback policy queried for %q, want previous target", path)
+		}
+		return binaryFiles{path: path, dir: root, label: "default-label"}, nil
+	}
+	f.follow(CodeFailed, "", "")
+	assertLinkTarget(t, f.path, oldLinkTarget)
+	if _, err := os.Stat(filepath.Join(dir, newLinkTarget)); !os.IsNotExist(err) {
+		t.Fatalf("candidate was published with an unrestorable previous target: %v", err)
+	}
+}
+
+func TestBinarySymlinkRefusesNonExecutableRollback(t *testing.T) {
+	f := newSymlinkFixture(t)
+	f.follow(0, FollowDeployed, "")
+	previous := filepath.Join(filepath.Dir(f.path), oldLinkTarget)
+	if err := os.Chmod(previous, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.gate.Cfg.Binary("tool").Version = []string{"/usr/bin/grep", "-o", "v1.0.0", "{candidate}"}
+	if _, err := f.gate.RollbackBinary(t.Context(), "tool"); ExitCode(err) != CodeFailed {
+		t.Fatalf("rollback exit %d, want %d: %v", ExitCode(err), CodeFailed, err)
+	}
+	assertLinkTarget(t, f.path, newLinkTarget)
 }

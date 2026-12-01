@@ -69,6 +69,7 @@ type BinaryIntent struct {
 	InstallPath    string       `json:"install_path"`
 	Target         string       `json:"target,omitempty"`
 	LinkWork       *BinaryWork  `json:"link_work,omitempty"`
+	LinkWorkTarget string       `json:"link_work_target,omitempty"`
 	CreatedTarget  bool         `json:"created_target"`
 	Staged         *BinaryWork  `json:"staged,omitempty"`
 	StagedComplete bool         `json:"staged_complete"`

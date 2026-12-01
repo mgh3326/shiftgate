@@ -464,6 +464,10 @@ it, then installs each release under its rendered name and switches the
 link atomically. Rollback points the link back to the previous target.
 Pruning retains the active target, the previous target, and the newest
 `keep` other regular files matching the name template, by modification time.
+If two release tags point to the same commit, a commit-only template renders
+the same name for both. Shiftgate reuses a name only when the checksums
+match. Include `{tag}` alongside `{sha8}` when those releases ship different
+assets.
 
 ```yaml
 binaries:

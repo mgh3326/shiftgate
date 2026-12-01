@@ -273,7 +273,7 @@ func (r *binaryRun) runBinary(ctx context.Context, op, tag string) (*BinaryResul
 	ctx, cancel := context.WithTimeout(ctx, r.bin.Timeout.D())
 	defer cancel()
 	if (op == "follow" || r.bin.Unit != nil || r.bin.Layout.Symlink != nil) && r.cur.InstalledTag != "" {
-		if err := r.verifyInstalled(); err != nil {
+		if err := r.verifyInstalled(ctx); err != nil {
 			return nil, fail(CodeFailed, "%s: drift: %v", name, err)
 		}
 	}
