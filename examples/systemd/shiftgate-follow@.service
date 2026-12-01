@@ -7,4 +7,6 @@ Type=oneshot
 EnvironmentFile=/etc/shiftgate/follow/%i.env
 ExecStart=/usr/local/bin/shiftgate follow %i --tag ${TAG}
 SuccessExitStatus=75
-TimeoutStartSec=30min
+# One tick: registry lookup + status check + before_deploy (up to 30m) and its
+# kill grace + deploy + render wait. See README, follow.before_deploy.
+TimeoutStartSec=45min

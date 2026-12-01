@@ -365,6 +365,22 @@ command. With a hook-only configuration, the command runs before the image pull.
 Shiftgate discards command output. A nonzero exit, timeout or failure to start
 returns exit 1 for that tick and the next `follow` can retry the digest.
 
+The outer `shiftgate-follow@.service` unit must outlast one whole tick, so
+size `TimeoutStartSec` as the sum of:
+
+- the registry lookup (up to 30s per request, a token request and a `HEAD`);
+- the pull and inspect, plus the status check when `require_status` is set
+  (up to 10 requests of 10s each);
+- the `before_deploy` timeout (up to 30m) and its kill grace (about 5s);
+- the deploy: pull, `pre_deploy`, `health.timeout`, `drain_timeout` and
+  `stop_timeout`;
+- the render wait, `haproxy.reload_wait`.
+
+[`examples/systemd/shiftgate-follow@.service`](examples/systemd/shiftgate-follow@.service)
+sets `TimeoutStartSec=45min`: the 30m hook maximum plus 15m for everything
+else. Raise it when a pull or deploy of yours needs more than that, and
+leave it at the sum without a hook.
+
 The hold lives in `state.json` (`hold: {digest, reason, op_id, at}`). It
 is released when the tag resolves to any other digest, or when the held
 digest is deployed explicitly with `shiftgate deploy`.
