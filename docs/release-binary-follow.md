@@ -104,7 +104,7 @@ binaries:
 
 Hooks are argv, run directly (no shell). Placeholders: `{candidate}` (the
 downloaded file), `{path}` (the installed path), `{tag}`, `{previous_tag}`,
-`{sha8}`/`{sha12}` (tag commit), `{unit}` (the unit name) for `ready`, and `{pid}` for `health`: the MainPID shiftgate reads once `ready` has passed and then pins for the window.
+`{sha8}`/`{sha12}` (tag commit), `{unit}` (the unit name) for `ready`, and `{pid}` for `health`: the MainPID shiftgate pins before `ready` and checks again after it and through the window.
 
 | hook | step | rc 0 | rc 3 | other rc |
 |---|---|---|---|---|
@@ -155,10 +155,16 @@ lock: nothing in the mergewake daemon or the hub depends on a container flip.
 
 **Replay.** Every action from step 7 on is idempotent and checked before it is
 taken. The previous binary is kept by **copy** (`<path>.prev-<tag>`, or the old
-symlink target), never moved. A restore writes `<path>.new` from that copy and
-renames it over `<path>`. Before any switch or restore, shiftgate compares the
-installed file's sha256 (or the link's target) with the one the step wants; if
-it is already there, the action is skipped. A crash at any point therefore
+symlink target), never moved. A restore writes `<path>.new` from that copy, gives it the SELinux context of
+the final path (as in step 7), renames it over `<path>`, and verifies the final
+path's context. Before any switch or restore, shiftgate compares the installed
+file's sha256 and context (or the link's target) with what the step wants; if
+both already match, the action is skipped.
+
+Staging records in the intent whether this operation **created** the staged
+target. A symlink target that already exists (for example the kept binary that
+`rollback` re-installs) is verified by sha256 and reused. Cleanup removes a
+target only if this operation created it and the link does not point to it. A crash at any point therefore
 leaves a phase that `recover` can repeat safely.
 
 | # | step | side effects so far | on failure: undone | exit | hold? | record | notice |
@@ -171,13 +177,13 @@ leaves a phase that `recover` can repeat safely.
 | 5 | `preflight` hooks (H2) | the same | file removed | 1 | **yes** `preflight_failed` | failure | OnFailure |
 | 6 | host lock; early `gate` (H3, H4), to avoid staging while busy | the same | file kept for the next tick | 0 (`waiting gate`) on 3; 1 on other | no | no | only on rc other than 0/3 |
 | 7 | intent `phase: staging`; copy the previous binary to its kept name (M5, H11); stage the candidate without switching anything (file: `<path>.new` in the same directory, chmod, SELinux context of the final path (H6); symlink: `<dir>/<name>`, context); re-hash the staged file (M2) | kept copy; staged file | staged file removed; intent cleared | 1 | **yes** `stage_failed` | failure | OnFailure |
-| 8 | intent `phase: starting`; authoritative `gate` (rc 3 or other → remove the staged file, clear the intent, exit as in 6: nothing was switched); `stop` (when set); `before_start` hooks (H5); switch (rename `<path>.new` over `<path>` (M6), or switch the symlink); verify the final path's context (H6); `start` — or `restart` | **service restarted on the new binary** | on success: step 9. On failure after the switch: step 10. On failure before it: `start` the unchanged service if it was stopped, then as 10 | from 10 | from 10 | from 10 | from 10 |
-| 9 | intent `phase: verifying`; `ready` once (M8, H8, H9); read and pin the MainPID; `after_ready` (H10); the window: the unit stays `active` with the pinned MainPID (core) and `health {pid}` passes every interval (M9, H8) | the same | on success: step 11. On failure: step 10 | from 10 | from 10 | from 10 | from 10 |
+| 8 | intent `phase: starting`; authoritative `gate` (rc 3 or other → remove the staged file, clear the intent, exit as in 6: nothing was switched); `stop` (when set); `before_start` hooks (H5); switch (rename `<path>.new` over `<path>` (M6), or switch the symlink); verify the final path's context (H6); `start` — or `restart` | **service restarted on the new binary** | on success: step 9. On failure after the switch: step 10. On failure before it: `start` the unchanged service if it was stopped; if that start succeeds, remove the staged file, clear the intent, exit 1 with a hold `start_failed`; if it fails, keep the intent and go to 10c (`rollback_start`, exit 3) | from 10 | from 10 | from 10 | from 10 |
+| 9 | intent `phase: verifying`; wait (bounded, 10 s) for a non-zero MainPID and pin it; `ready` once (M8, H8, H9); the MainPID must still be the pinned one (`exec` keeps the PID, so a different PID means the unit restarted, which is a failure); `after_ready` (H10); the window: the unit stays `active` with the pinned MainPID (core) and `health {pid}` passes every interval (M9, H8) | the same | on success: step 11. On failure: step 10 | from 10 | from 10 | from 10 | from 10 |
 | 10 | intent `phase: rolling_back`, `rollback_step` updated before each action: restore the previous binary from its kept copy (or switch the symlink back), `stop`+`start` or `restart`, then `ready` and the window on it (M10, H11) | previous restored | — | 1 | **yes** `health_failed` or `start_failed` | failure, `failed_step` = the step of 8/9 that failed | OnFailure (one) |
 | 10b | in 10, the previous fails `ready` or the window (M11) | both tried | nothing more; no loop; intent kept | 3 | yes | failure, `failed_step: rollback_health` | OnFailure (one) |
 | 10c | in 10, restoring the previous, or its stop/start/restart, fails | partial | nothing more; intent kept with the failed `rollback_step` | 3 | yes | failure, `failed_step: rollback_<restore\|stop\|start\|restart>` | OnFailure (one) |
 | 11 | success. (a) one atomic state write: `installed_tag`, its asset and sum, intent `phase: finalizing` holding the complete record payload (with `deployed_at` and `source`). (b) `record` hook with that saved payload (failure logged, never changes the result, PR #14). (c) clear the intent. (d) prune kept files beyond `keep` (errors logged only) | done | — | 0 (`deployed`) | no | success (M12, H12) | none (M13) |
-| R | `recover <bin>` with an intent: `staging` → remove the staged file, clear, hold `interrupted`, exit 1; `starting` before the switch → as `staging` after starting a stopped service; `starting` after the switch, or `verifying` → step 10; `rolling_back` → repeat step 10 from `rollback_step` (each action checked first, see Replay); `finalizing` → run 11b-d with the **saved** payload, exit 0 | — | — | as the step it runs | as that step | yes | as that step |
+| R | `recover <bin>` with an intent: `staging` → remove the staged file, clear, hold `interrupted`, exit 1; `starting` before the switch → start the service if it is stopped, then as `staging`; a failed start keeps the intent and goes to 10c (`rollback_start`, exit 3); `starting` after the switch, or `verifying` → step 10; `rolling_back` → repeat step 10 from `rollback_step` (each action checked first, see Replay); `finalizing` → run 11b-d with the **saved** payload, exit 0 | — | — | as the step it runs | as that step | yes | as that step |
 
 A replayed record is byte-identical to the first one. A record hook must
 therefore treat an existing key whose body equals the payload as success; that
@@ -200,7 +206,7 @@ command, run by shiftgate at the named step; shiftgate judges only its rc.
 | M3, H1 | the candidate runs and prints its tag | 4 | core (`version`) | all |
 | M4 | never older, never the same again; older only by explicit `deploy --release` | 2 | core | all |
 | M5, H11 | previous binary kept for rollback | 7 | core (`keep`) | all |
-| M6 | atomic install; touch only the binary (never the wrapper, config or state) | 7 | core (`layout`; the wrapper is outside `file:`) | all |
+| M6 | atomic install; touch only the binary (never the wrapper, config or state) | 7 (stage), 8 (the rename or link switch) | core (`layout`; the wrapper is outside `file:`) | all |
 | M7 | one deploy at a time; a person's hold stops it | 0, 1, 7-11 | core (binary lock; the `state_dir` host lock in 7-11; `hold`) | all |
 | M8 | the restart reaches the new process: active within 10 s, MainPID argv is the daemon within 15 s | 9, and 10 for the previous | hook (`ready`: `mergewake-health --ready {unit}`; it polls the unit itself); core then pins the MainPID | mergewake |
 | M9 | 3-minute health window: same MainPID, no ERROR rows from the new PID, one `hk change sync run` with `errors:0` | 9, and 10 | hook (`health`: `mergewake-health {pid}`, a script mergewake-design ships); same MainPID and window length core | mergewake |
@@ -210,8 +216,8 @@ command, run by shiftgate at the named step; shiftgate judges only its rc.
 | M13 | no notice for a normal deploy | 11 | core | all |
 | M14 | no secrets read or printed | all | core (no env reads; hook output not printed) | all |
 | H2 | the candidate works against live data before anything changes (`catalog list`, `plan`) | 5 | hook (`preflight`) | hub |
-| H3 | no node mid-landing a hub spawn | 6 | hook (`gate`: `panewire hub restart-gate`, panewire hk 7700) | hub |
-| H4 | no live reviewer job loses its result | 6 | hook (the same `gate`) | hub |
+| H3 | no node mid-landing a hub spawn | 6 (early), 8 (authoritative: the run that authorizes the stop) | hook (`gate`: `panewire hub restart-gate`, panewire hk 7700) | hub |
+| H4 | no live reviewer job loses its result | 6 (early), 8 (authoritative) | hook (the same `gate`) | hub |
 | H5 | a non-empty MySQL dump, and a copy of `var/hub-inbox.sqlite3` when it exists, after stop and before start | 8 | hook (`before_start`: panewire's `bin/predeploy-dump.sh {tag}`, panewire hk 7728; it fails unless both are made) | hub |
 | H6 | the installed file has the SELinux context the policy sets for its **final** path (`bin_t` under `/usr/local/bin`, `home_bin_t` under `~/.local/bin`) | 7, 8 | core: when SELinux is enabled, read `matchpathcon <final path>`, `chcon` the staged file to that context (rename keeps the inode's label), and after the switch verify the final path with `matchpathcon -V`; a mismatch is a failed start (10) | all on oci |
 | H7 | migrations apply once, at start, additive | 8 | not shiftgate's: the hub does it; a non-additive one is held by its design session (`hold`) | hub |
