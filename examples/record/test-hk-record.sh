@@ -25,16 +25,6 @@ case "$1 $2" in
   'doc get')
     key=${3:?}
     printf 'get:%s\n' "$key" >> "$calls"
-    if [[ ${FAKE_DELAY_KEY:-} == "$key" ]]; then
-      if flock -n "${FAKE_LOCK_FILE:?}" true 2>/dev/null; then
-        touch "$FAKE_BARRIER_DIR/$BASHPID"
-        for _ in {1..200}; do
-          [[ $(find "$FAKE_BARRIER_DIR" -type f | wc -l) -ge 2 ]] && break
-          sleep 0.01
-        done
-        [[ $(find "$FAKE_BARRIER_DIR" -type f | wc -l) -ge 2 ]]
-      fi
-    fi
     if [[ -n ${FAKE_LOOKUP_ERROR:-} ]]; then
       printf '%s\n' "$FAKE_LOOKUP_ERROR" >&2
       exit 1
@@ -54,6 +44,14 @@ case "$1 $2" in
     if [[ -f $store/$key_path ]]; then
       jq -n --arg key "$key" --rawfile body "$store/$key_path" '{key:$key,body:$body}'
       exit 0
+    fi
+    if [[ ${FAKE_DELAY_KEY:-} == "$key" ]] && flock -n "${FAKE_LOCK_FILE:?}" true 2>/dev/null; then
+      touch "$FAKE_BARRIER_DIR/$BASHPID"
+      for _ in {1..200}; do
+        [[ $(find "$FAKE_BARRIER_DIR" -type f | wc -l) -ge 2 ]] && break
+        sleep 0.01
+      done
+      [[ $(find "$FAKE_BARRIER_DIR" -type f | wc -l) -ge 2 ]]
     fi
     printf 'handoffkeep: not_found\n' >&2
     exit 1
