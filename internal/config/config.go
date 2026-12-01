@@ -641,6 +641,7 @@ func (f *File) validate() error {
 		names[bin.Name] = true
 		bin.validate(bad)
 	}
+	validateBinaryPaths(f.Binaries, bad)
 	for b, svc := range binds {
 		host, port, _ := net.SplitHostPort(b)
 		ip, _ := BindAddr(b)

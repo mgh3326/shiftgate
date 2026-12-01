@@ -103,3 +103,17 @@ func TestCLIContainerManualHoldOutput(t *testing.T) {
 		t.Fatalf("unhold = %d, %q", code, output)
 	}
 }
+
+func TestCLIBinaryRejectsOverlappingFiles(t *testing.T) {
+	second := binaryEntry[strings.Index(binaryEntry, "  - name:"):]
+	second = strings.Replace(second, "name: tool", "name: other", 1)
+	for _, suffix := range []string{"", ".new", ".prev-v1.0.0"} {
+		t.Run("tool"+suffix, func(t *testing.T) {
+			entry := binaryEntry + strings.Replace(second, "/unused/tool", "/unused/./tool"+suffix, 1)
+			code, out := binaryCLI(t, entry).run("status", "--json")
+			if code != 78 || !strings.Contains(out, "overlapping binary paths") {
+				t.Fatalf("overlapping config = %d, %q, want exit 78", code, out)
+			}
+		})
+	}
+}

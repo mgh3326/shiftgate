@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 
 	"github.com/mgh3326/shiftgate/internal/state"
 )
@@ -15,6 +16,9 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 	}
 	defer lock.Unlock()
 	p := r.cur.Pending
+	if p != nil && p.InstallPath != filepath.Clean(r.bin.Layout.File) {
+		return nil, r.recoveryError("layout.file changed since op %s (recorded %q, configured %q)", p.OpID, p.InstallPath, r.bin.Layout.File)
+	}
 	pendingOp := ""
 	if p != nil && !p.RecordHandled {
 		pendingOp = p.OpID
@@ -37,7 +41,7 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 	case state.BinaryStaging:
 		return nil, r.abortBeforeSwitch(ctx, p, "interrupted", "7", "staging", errors.New("staging interrupted"))
 	case state.BinaryStarting:
-		sum, err := binaryDigest(r.bin.Layout.File)
+		sum, err := binaryDigest(p.InstallPath)
 		if err != nil {
 			return nil, r.recoveryError("identify installed file: %v", err)
 		}
@@ -68,7 +72,7 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 
 func (r *binaryRun) abortBeforeSwitch(ctx context.Context, p *state.BinaryIntent, reason, step, name string, cause error) error {
 	if p.CreatedTarget {
-		if err := removeSyncedFile(r.bin.Layout.File + ".new"); err != nil {
+		if err := removeSyncedFile(p.InstallPath + ".new"); err != nil {
 			return r.recoveryError("remove staged file after %s: %v", reason, err)
 		}
 	}
@@ -90,6 +94,11 @@ func (r *binaryRun) finishFailure(ctx context.Context, p *state.BinaryIntent, re
 func (r *binaryRun) restore(ctx context.Context, p *state.BinaryIntent, cause error) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.bin.Timeout.D())
 	defer cancel()
+	if p.Phase != state.BinaryRollingBack {
+		// The forward rename consumed its staged file. A restore must
+		// establish separate ownership before touching a new .new file.
+		p.CreatedTarget = false
+	}
 	p.Phase, p.RollbackStep = state.BinaryRollingBack, "restore"
 	if err := r.saveIntent(p); err != nil {
 		return err
@@ -114,7 +123,7 @@ func (r *binaryRun) restore(ctx context.Context, p *state.BinaryIntent, cause er
 }
 
 func (r *binaryRun) restorePrevious(ctx context.Context, p *state.BinaryIntent) error {
-	files, err := openBinaryFiles(ctx, r.bin.Layout.File)
+	files, err := openBinaryFiles(ctx, p.InstallPath)
 	if err != nil {
 		return err
 	}

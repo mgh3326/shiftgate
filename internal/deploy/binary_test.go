@@ -613,3 +613,126 @@ func TestBinaryUndoFailureLeavesRecoverableIntent(t *testing.T) {
 		t.Fatalf("recovery changed the failure record: %v", lines)
 	}
 }
+
+func TestBinaryStagePreservesOccupiedBackup(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.old()
+	path := f.path + ".prev-v1.0.0"
+	f.write(path, "independent file", 0o700)
+	f.write(f.path+".new", "occupied staging path", 0o700)
+	_, err := f.gate.FollowBinary(t.Context(), "tool")
+	if ExitCode(err) != 1 || f.read(path) != "independent file" {
+		t.Fatalf("follow = %v; occupied backup contains %q", err, f.read(path))
+	}
+	f.assertInstalled("v1.0.0")
+}
+
+func TestBinaryRecoverRefusesChangedInstallPath(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.old()
+	crashBinaryAt(t, f, checkpointSwitched)
+	original := f.path
+	bin := f.gate.Cfg.Binary("tool")
+	bin.Layout.File = original + "-replacement"
+	f.write(bin.Layout.File, f.assets["v1.0.0"], 0o700)
+	f.write(bin.Layout.File+".new", "independent staging file", 0o700)
+	_, err := f.gate.RecoverBinary(t.Context(), "tool")
+	if ExitCode(err) != 3 {
+		t.Fatalf("recover after layout change = %v (exit %d), want exit 3", err, ExitCode(err))
+	}
+	if f.read(original) != f.assets[f.latest] || f.read(bin.Layout.File+".new") != "independent staging file" || f.state().Pending == nil {
+		t.Fatal("layout mismatch modified a file or cleared the original intent")
+	}
+	bin.Layout.File = original
+	if _, err := f.gate.RecoverBinary(t.Context(), "tool"); ExitCode(err) != 1 {
+		t.Fatalf("recover with original layout = %v, want exit 1", err)
+	}
+	f.assertInstalled("v1.0.0")
+}
+
+func TestBinaryRecoverRepairsIncompleteStagedMode(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.old()
+	crashBinaryAt(t, f, checkpointSwitched)
+	s := f.state()
+	s.Pending.Phase, s.Pending.RollbackStep = state.BinaryRollingBack, "restore"
+	if err := f.gate.Store.SaveBinary("tool", s); err != nil {
+		t.Fatal(err)
+	}
+	f.write(f.path+".new", f.assets["v1.0.0"], 0o600)
+	if _, err := f.gate.RecoverBinary(t.Context(), "tool"); ExitCode(err) != 1 {
+		t.Fatalf("recover = %v, want exit 1", err)
+	}
+	f.assertInstalled("v1.0.0")
+	info, err := os.Stat(f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o751 {
+		t.Fatalf("restored file mode = %04o, want 0751", info.Mode().Perm())
+	}
+}
+
+func crashBinaryAt(t *testing.T, f *releaseFixture, checkpoint binaryCheckpoint) {
+	t.Helper()
+	f.gate.binaryCheckpoint = func(point binaryCheckpoint) {
+		if point == checkpoint {
+			panic(checkpoint)
+		}
+	}
+	defer func() {
+		f.gate.binaryCheckpoint = nil
+		if got := recover(); got != checkpoint {
+			t.Fatalf("did not crash at %s: %v", checkpoint, got)
+		}
+	}()
+	f.gate.FollowBinary(t.Context(), "tool")
+}
+
+func TestBinaryFollowReportsInstalledDrift(t *testing.T) {
+	for _, drift := range []string{"missing", "different bytes", "non-executable"} {
+		t.Run(drift, func(t *testing.T) {
+			f := newReleaseFixture(t)
+			f.old()
+			f.follow(0, FollowDeployed, "")
+			path := f.gate.Store.Path("tool")
+			saved := f.read(path)
+			switch drift {
+			case "missing":
+				if err := os.Remove(f.path); err != nil {
+					t.Fatal(err)
+				}
+			case "different bytes":
+				f.write(f.path, binaryScript("v9.9.9"), 0o700)
+			case "non-executable":
+				if err := os.Chmod(f.path, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			res, err := f.gate.FollowBinary(t.Context(), "tool")
+			if ExitCode(err) != 1 {
+				t.Fatalf("follow with %s = %+v, %v; want exit 1", drift, res, err)
+			}
+			if f.read(path) != saved || f.read(f.path+".prev-v1.0.0") != f.assets["v1.0.0"] ||
+				f.api.Load() != 1 || f.sum.Load() != 1 || f.dl.Load() != 1 {
+				t.Fatal("drift check modified state, backups, or requested status/downloads")
+			}
+		})
+	}
+}
+
+func TestBinarySameTagDeployPreservesInstalledBuild(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.old()
+	f.latest = "v1.0.0"
+	f.follow(0, FollowUpToDate, "")
+	original := f.assets[f.latest]
+	f.release(f.latest, original+"# rebuilt\n")
+	res, err := f.gate.DeployBinary(t.Context(), "tool", f.latest)
+	if ExitCode(err) != 1 || f.read(f.path) != original {
+		t.Fatalf("same-tag replacement = %+v, %v, installed %q", res, err, f.read(f.path))
+	}
+	if s := f.state(); s.InstalledSHA256 != testSum(original) || s.Pending != nil {
+		t.Fatalf("same-tag replacement changed committed identity: %+v", s)
+	}
+}

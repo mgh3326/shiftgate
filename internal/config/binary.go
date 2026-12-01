@@ -133,3 +133,24 @@ func (b *Binary) validate(bad func(string, ...any)) {
 		bad("%s: timeout must be positive and keep must not be negative", where)
 	}
 }
+
+// Reserve each binary's install, staging, and versioned backup names.
+func validateBinaryPaths(binaries []*Binary, bad func(string, ...any)) {
+	for i, a := range binaries {
+		x := filepath.Clean(a.Layout.File)
+		for _, b := range binaries[:i] {
+			y := filepath.Clean(b.Layout.File)
+			if x == y || binarySidecarOf(x, y) || binarySidecarOf(y, x) {
+				bad("overlapping binary paths: %s (%s) and %s (%s)", a.Name, x, b.Name, y)
+			}
+		}
+	}
+}
+
+func binarySidecarOf(path, installed string) bool {
+	if path == installed+".new" {
+		return true
+	}
+	tag, ok := strings.CutPrefix(path, installed+".prev-")
+	return ok && ValidReleaseTag(tag)
+}

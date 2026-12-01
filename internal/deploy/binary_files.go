@@ -62,6 +62,24 @@ func binaryDigest(path string) (string, error) {
 	return hex.EncodeToString(sum.Sum(nil)), nil
 }
 
+func verifyInstalledBinary(path, want string) error {
+	sum, err := binaryDigest(path)
+	if err != nil {
+		return err
+	}
+	if sum != want || sum == "" {
+		return fmt.Errorf("%s is missing or its checksum changed", path)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode().Perm()&0o111 == 0 {
+		return fmt.Errorf("%s is not executable", path)
+	}
+	return nil
+}
+
 func (f binaryFiles) matches(ctx context.Context, path, sum string) (bool, error) {
 	actual, err := binaryDigest(path)
 	if err != nil || actual != sum {
@@ -133,24 +151,43 @@ func (f binaryFiles) copy(ctx context.Context, src string, dst *os.File, sum str
 	return dst.Sync()
 }
 
-func (f binaryFiles) keep(ctx context.Context, path, sum string) error {
-	ok, err := f.matches(ctx, path, sum)
-	if err != nil {
-		return err
+// matchesCopy checks content, context, mode, and ownership before reuse.
+// Sync the matched inode in case the original attempt stopped before fsync.
+func (f binaryFiles) matchesCopy(ctx context.Context, src, dst, sum string) (bool, error) {
+	ok, err := f.matches(ctx, dst, sum)
+	if err != nil || !ok {
+		return false, err
 	}
-	if ok {
-		src, err := os.Stat(f.path)
-		if err != nil {
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return false, err
+	}
+	file, err := os.Open(dst)
+	if err != nil {
+		return false, err
+	}
+	defer file.Close()
+	dstInfo, err := file.Stat()
+	if err != nil {
+		return false, err
+	}
+	a, b := srcInfo.Sys().(*syscall.Stat_t), dstInfo.Sys().(*syscall.Stat_t)
+	if os.SameFile(srcInfo, dstInfo) || srcInfo.Mode() != dstInfo.Mode() || a.Uid != b.Uid || a.Gid != b.Gid {
+		return false, nil
+	}
+	return true, file.Sync()
+}
+
+func (f binaryFiles) keep(ctx context.Context, path, sum string) error {
+	if _, err := os.Lstat(path); err == nil {
+		if ok, err := f.matchesCopy(ctx, f.path, path, sum); err != nil {
 			return err
+		} else if ok {
+			return syncBinaryDir(path)
 		}
-		dst, err := os.Stat(path)
-		if err != nil {
-			return err
-		}
-		a, b := src.Sys().(*syscall.Stat_t), dst.Sys().(*syscall.Stat_t)
-		if src.Mode() == dst.Mode() && a.Uid == b.Uid && a.Gid == b.Gid {
-			return nil
-		}
+		return fmt.Errorf("kept path %s already exists with different content or metadata", path)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	dst, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
 	if err != nil {
@@ -164,7 +201,12 @@ func (f binaryFiles) keep(ctx context.Context, path, sum string) error {
 	if err := dst.Close(); err != nil {
 		return err
 	}
-	return renameBinaryFile(dst.Name(), path)
+	// Link publishes the complete copy without replacing a destination
+	// that another writer may have created after the preflight check.
+	if err := os.Link(dst.Name(), path); err != nil {
+		return err
+	}
+	return syncBinaryDir(path)
 }
 
 func (f binaryFiles) stage(ctx context.Context, src, sum string) error {
@@ -213,13 +255,6 @@ func (f binaryFiles) activate(ctx context.Context, sum string) (bool, error) {
 		return true, errors.New("installed file failed checksum verification")
 	}
 	return true, nil
-}
-
-func renameBinaryFile(src, dst string) error {
-	if err := os.Rename(src, dst); err != nil {
-		return err
-	}
-	return syncBinaryDir(dst)
 }
 
 func syncBinaryDir(path string) error {

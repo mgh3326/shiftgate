@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/mgh3326/shiftgate/internal/config"
@@ -53,6 +54,7 @@ type BinaryIntent struct {
 	Op            string          `json:"op"`
 	Tag           string          `json:"tag"`
 	Phase         BinaryPhase     `json:"phase"`
+	InstallPath   string          `json:"install_path"`
 	CreatedTarget bool            `json:"created_target"`
 	RollbackStep  string          `json:"rollback_step"`
 	Record        json.RawMessage `json:"record"`
@@ -128,6 +130,30 @@ func (st Store) LoadBinary(name string) (*BinaryState, error) {
 	return &s, nil
 }
 
+// LockBinary makes a new state_dir durable before LockService creates any
+// operation directories inside it.
+func (st Store) LockBinary(name string) (*Lock, error) {
+	if err := mkdirDurable(st.Dir); err != nil {
+		return nil, err
+	}
+	return st.LockService(name)
+}
+
+func mkdirDurable(path string) error {
+	path = filepath.Clean(path)
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	parent := filepath.Dir(path)
+	if err := mkdirDurable(parent); err != nil {
+		return err
+	}
+	if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return syncDir(parent)
+}
+
 func (st Store) SaveBinary(name string, s *BinaryState) error {
 	s.Kind = "binary"
 	if s.Kept == nil {
@@ -139,8 +165,13 @@ func (st Store) SaveBinary(name string, s *BinaryState) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(st.serviceDir(name), 0o700); err != nil {
+	if err := mkdirDurable(st.serviceDir(name)); err != nil {
 		return err
+	}
+	// LockService may have created the service directory without syncing
+	// state_dir. Anchor that directory entry before writing the journal.
+	if err := syncDir(st.Dir); err != nil {
+		return fmt.Errorf("sync binary state directory: %w", err)
 	}
 	return WriteFileAtomic(st.Path(name), append(b, '\n'), 0o600)
 }
