@@ -43,7 +43,7 @@ func TestRecordHelper(t *testing.T) {
 	args := os.Args[separator+1:]
 	mode, dir, output := args[0], args[1], args[2]
 	if mode == "grandchild" {
-		time.Sleep(6 * time.Second)
+		time.Sleep(3 * time.Second)
 		if err := os.WriteFile(output, []byte("late write"), 0600); err != nil {
 			os.Exit(2)
 		}
@@ -136,7 +136,7 @@ func TestRecordTimeoutKillsGrandchild(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "marker")
 	pidFile := filepath.Join(dir, "grandchild.pid")
-	timeout := config.Duration(5 * time.Second)
+	timeout := config.Duration(2 * time.Second)
 	h.cfg.Record = &config.Record{
 		Command: []string{exe, "-test.run=^TestRecordHelper$", "--", "spawn-grandchild", h.store.Dir, marker, pidFile},
 		Target:  "oci", Timeout: &timeout,
