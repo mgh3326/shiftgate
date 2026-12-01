@@ -205,6 +205,18 @@ func TestRecordConfig(t *testing.T) {
 }
 
 func TestRecordOptOutConfig(t *testing.T) {
+	binaryConfig := func(t *testing.T, value string) []byte {
+		t.Helper()
+		dir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		stateDir := filepath.Join(dir, "state")
+		if err := os.Mkdir(stateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return []byte(fmt.Sprintf("state_dir: %q\n", stateDir) + base + fmt.Sprintf("binaries:\n  - name: tool\n    record: %s\n    github: owner/repo\n    asset: tool\n    require_status: [deploy-ok]\n    version: ['{candidate}']\n    layout: {file: %q}\n", value, filepath.Join(dir, "tool")))
+	}
 	off, err := config.Parse([]byte(strings.Replace(base, "    image:", "    record: off\n    image:", 1)))
 	if err != nil || !bool(off.Services[0].Record) {
 		t.Fatalf("service record: off = %+v, %v", off, err)
@@ -218,24 +230,14 @@ func TestRecordOptOutConfig(t *testing.T) {
 			}
 		})
 		t.Run("binary/"+value, func(t *testing.T) {
-			data := base + "binaries:\n  - name: tool\n    record: " + value + "\n    github: owner/repo\n    asset: tool\n    require_status: [deploy-ok]\n    version: ['{candidate}']\n    layout: {file: /tmp/tool}\n"
-			_, err := config.Parse([]byte(data))
+			_, err := config.Parse(binaryConfig(t, value))
 			if err == nil || !strings.Contains(err.Error(), "record must be the literal value off") {
 				t.Fatalf("record: %s error = %v", value, err)
 			}
 		})
 	}
 
-	dir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	stateDir := filepath.Join(dir, "state")
-	if err := os.Mkdir(stateDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	data := fmt.Sprintf("state_dir: %q\n", stateDir) + base + fmt.Sprintf("binaries:\n  - name: tool\n    record: off\n    github: owner/repo\n    asset: tool\n    require_status: [deploy-ok]\n    version: ['{candidate}']\n    layout: {file: %q}\n", filepath.Join(dir, "tool"))
-	f, err := config.Parse([]byte(data))
+	f, err := config.Parse(binaryConfig(t, "off"))
 	if err != nil || len(f.Binaries) != 1 || !bool(f.Binaries[0].Record) {
 		t.Fatalf("binary record: off = %+v, %v", f, err)
 	}
