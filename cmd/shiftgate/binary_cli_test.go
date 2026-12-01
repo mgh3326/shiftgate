@@ -76,6 +76,21 @@ func TestCLIBinaryVersionLiteralBraces(t *testing.T) {
 	}
 }
 
+func TestCLIBinaryVersionShellExpansion(t *testing.T) {
+	entry := strings.Replace(binaryEntry, `"{candidate}", "--version"`,
+		`'/bin/sh', '-c', 'exec "$1" "$2"', 'version', '{candidate}', '${VERSION_FLAG}'`, 1)
+	for _, token := range []string{"pid", "unit"} {
+		accepted := strings.Replace(entry, "${VERSION_FLAG}", "${"+token+"}", 1)
+		if code, out := binaryCLI(t, accepted).run("status", "--json"); code != 0 {
+			t.Fatalf("version with ${%s} refused: exit %d, %s", token, code, out)
+		}
+		refused := strings.Replace(entry, "${VERSION_FLAG}", "x${"+token+"}{"+token+"}", 1)
+		if code, out := binaryCLI(t, refused).run("status", "--json"); code != 78 || !strings.Contains(out, "placeholder {"+token+"}") {
+			t.Fatalf("version with a bare {%s}: exit %d, %s", token, code, out)
+		}
+	}
+}
+
 func TestCLIBinaryUnitConfigRefusals(t *testing.T) {
 	const unit = "    unit: {name: tool.service, scope: user}\n"
 	const restart = "    restart: [/usr/bin/true]\n"
