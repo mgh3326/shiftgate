@@ -87,6 +87,8 @@ type Gate struct {
 	GitHubBaseURL string
 	// GitHubWebBaseURL defaults to https://github.com.
 	GitHubWebBaseURL string
+	// Systemctl defaults to systemctl on PATH for binary unit status reads.
+	Systemctl        string
 	binaryCheckpoint func(binaryCheckpoint)
 	binaryOpenDir    func(string) (installDirectory, error)
 	Log              io.Writer

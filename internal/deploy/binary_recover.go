@@ -82,15 +82,22 @@ func (g *Gate) RecoverBinary(ctx context.Context, name string) (*BinaryResult, e
 		if err != nil {
 			return nil, r.recoveryError("identify installed file: %v", err)
 		}
-		if (p.Previous == nil && sum == "") || (p.Previous != nil && sum == p.Previous.SHA256) {
-			return nil, r.finishFailure(ctx, p, "interrupted", "8", "switch", errors.New("switch interrupted"))
+		renamed := p.Staged != nil && r.ownedInstallFile(r.path, &p.Staged.Inode)
+		if !p.SwitchComplete && !renamed &&
+			((p.Previous == nil && sum == "") || (p.Previous != nil && sum == p.Previous.SHA256)) {
+			return nil, r.startFailureBeforeSwitch(ctx, p, "interrupted", errors.New("switch interrupted"))
 		}
 		if sum != p.Candidate.SHA256 {
 			return nil, r.recoveryError("installed file matches neither side of the switch")
 		}
-		return nil, r.restore(ctx, p, errors.New("interrupted after switch"))
+		return nil, r.restore(ctx, p, "start_failed", "8", "switch", errors.New("interrupted after switch"))
+	case state.BinaryVerifying:
+		if r.bin.Unit == nil {
+			return nil, r.recoveryError("unit missing for verifying intent")
+		}
+		return nil, r.restore(ctx, p, "health_failed", "9", "health", errors.New("interrupted during verification"))
 	case state.BinaryRollingBack:
-		return nil, r.restore(ctx, p, errors.New("interrupted while restoring the previous binary"))
+		return nil, r.resumeRollback(ctx, p)
 	case state.BinaryRollbackFinalizing:
 		if err := r.finish(ctx, p); err != nil {
 			return nil, err
@@ -123,46 +130,116 @@ func (r *binaryRun) finishFailure(ctx context.Context, p *state.BinaryIntent, re
 	if err := r.prepareRecord(p, "failure", reason, step, name); err != nil {
 		return r.recoveryError("%s: save failure: %v", reason, err)
 	}
+	r.checkpoint(checkpointRollbackFinalizing)
 	if err := r.finish(ctx, p); err != nil {
 		return err
 	}
 	return fail(CodeFailed, "%s %s: %s: %v", r.bin.Name, p.Tag, reason, cause)
 }
 
-func (r *binaryRun) restore(ctx context.Context, p *state.BinaryIntent, cause error) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.bin.Timeout.D())
-	defer cancel()
-	if p.Phase != state.BinaryRollingBack {
-		if err := r.syncInstallDir(); err != nil {
-			return r.recoveryError("sync install directory before rollback: %v", err)
-		}
-		// Retain the promoted inode before reserving a restore work file.
-		p.StagedComplete = false
-		if p.Staged != nil {
-			p.RestoreFrom = &p.Staged.Inode
-		}
+func (r *binaryRun) startFailureBeforeSwitch(ctx context.Context, p *state.BinaryIntent, reason string, cause error) error {
+	if r.bin.Unit == nil || errors.Is(cause, errInstallDirChanged) || errors.Is(cause, errForeignBinaryFile) {
+		return r.finishFailure(ctx, p, reason, "8", "switch", cause)
 	}
-	p.Phase, p.RollbackStep = state.BinaryRollingBack, "restore"
+	p.Phase, p.RollbackStep = state.BinaryRollingBack, "health"
+	p.Failure = &state.BinaryFailure{Reason: reason, Step: "8", Name: "switch", Detail: cause.Error()}
 	if err := r.saveIntent(p); err != nil {
 		return err
 	}
-	if err := r.restorePrevious(ctx, p); err != nil {
-		r.cur.Hold = &state.BinaryHold{Tag: p.Tag, Reason: "start_failed", At: r.now()}
-		if saveErr := r.prepareRecord(p, "failure", "rollback_restore", "rollback_restore", "restore"); saveErr != nil {
-			return r.recoveryError("restore failed (%v); save failure: %v", err, saveErr)
-		}
-		if !p.RecordHandled {
-			if saveErr := r.deliverOrKeepRecord(ctx, r.bin.Name, p.OpID, p.Record); saveErr != nil {
-				return r.recoveryError("restore failed (%v); persist failed record delivery: %v", err, saveErr)
-			}
-			p.RecordHandled = true
-			if saveErr := r.saveIntent(p); saveErr != nil {
-				return saveErr
-			}
-		}
-		return r.recoveryError("rollback_restore: %v", err)
+	return r.resumeRollback(ctx, p)
+}
+
+func (r *binaryRun) restore(ctx context.Context, p *state.BinaryIntent, reason, step, name string, cause error) error {
+	if err := r.syncInstallDir(); err != nil {
+		return r.recoveryError("sync install directory before rollback: %v", err)
 	}
-	return r.finishFailure(ctx, p, "start_failed", "8", "switch", cause)
+	// Retain the promoted inode before reserving a restore work file.
+	p.StagedComplete = false
+	if p.Staged != nil {
+		p.RestoreFrom = &p.Staged.Inode
+	}
+	p.Phase, p.RollbackStep = state.BinaryRollingBack, "restore"
+	p.Failure = &state.BinaryFailure{Reason: reason, Step: step, Name: name, Detail: cause.Error()}
+	if err := r.saveIntent(p); err != nil {
+		return err
+	}
+	return r.resumeRollback(ctx, p)
+}
+
+func (r *binaryRun) resumeRollback(ctx context.Context, p *state.BinaryIntent) error {
+	// Rollback still has to run when the failed forward command used its
+	// full budget. Each rollback attempt has its own bounded context.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.bin.Timeout.D())
+	defer cancel()
+	if p.Failure == nil {
+		// An open journal written by slice a did not save the cause.
+		p.Failure = &state.BinaryFailure{Reason: "start_failed", Step: "8", Name: "switch", Detail: "interrupted while restoring the previous binary"}
+	}
+
+	switch p.RollbackStep {
+	case "restore":
+		r.checkpoint(checkpointRollbackRestore)
+		if err := r.restorePrevious(ctx, p); err != nil {
+			return r.rollbackFailure(ctx, p, err)
+		}
+		if r.bin.Unit == nil {
+			break
+		}
+		if p.Previous == nil {
+			return r.rollbackFailure(ctx, p, errors.New("no previous binary to restart"))
+		}
+		p.RollbackStep = "restart"
+		if err := r.saveIntent(p); err != nil {
+			return err
+		}
+		fallthrough
+	case "restart":
+		if r.bin.Unit == nil {
+			return r.recoveryError("unit missing for rollback restart")
+		}
+		r.checkpoint(checkpointRollbackRestart)
+		if err := r.restartUnit(ctx, p, "rollback"); err != nil {
+			return r.rollbackFailure(ctx, p, err)
+		}
+		p.RollbackStep = "health"
+		if err := r.saveIntent(p); err != nil {
+			return err
+		}
+		fallthrough
+	case "health":
+		if r.bin.Unit == nil {
+			return r.recoveryError("unit missing for rollback health")
+		}
+		r.checkpoint(checkpointRollbackHealth)
+		if failure := r.checkUnit(ctx, p, "rollback"); failure != nil {
+			return r.rollbackFailure(ctx, p, errors.New(failure.Detail))
+		}
+	default:
+		return r.recoveryError("unknown rollback step %q", p.RollbackStep)
+	}
+	if p.Previous != nil {
+		r.cur.Install(*p.Previous)
+	}
+	failure := p.Failure
+	return r.finishFailure(ctx, p, failure.Reason, failure.Step, failure.Name, errors.New(failure.Detail))
+}
+
+func (r *binaryRun) rollbackFailure(ctx context.Context, p *state.BinaryIntent, cause error) error {
+	step := "rollback_" + p.RollbackStep
+	r.cur.Hold = &state.BinaryHold{Tag: p.Tag, Reason: p.Failure.Reason, At: r.now()}
+	if err := r.prepareRecord(p, "failure", step, step, p.RollbackStep); err != nil {
+		return r.recoveryError("%s failed (%v); save failure: %v", step, cause, err)
+	}
+	if !p.RecordHandled {
+		if err := r.deliverOrKeepRecord(ctx, r.bin.Name, p.OpID, p.Record); err != nil {
+			return r.recoveryError("%s failed (%v); persist failed record delivery: %v", step, cause, err)
+		}
+		p.RecordHandled = true
+		if err := r.saveIntent(p); err != nil {
+			return err
+		}
+	}
+	return r.recoveryError("%s: %v", step, cause)
 }
 
 func (r *binaryRun) restorePrevious(ctx context.Context, p *state.BinaryIntent) error {

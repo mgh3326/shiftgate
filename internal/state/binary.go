@@ -54,10 +54,19 @@ type BinaryPhase string
 const (
 	BinaryStaging            BinaryPhase = "staging"
 	BinaryStarting           BinaryPhase = "starting"
+	BinaryVerifying          BinaryPhase = "verifying"
 	BinaryFinalizing         BinaryPhase = "finalizing"
 	BinaryRollbackFinalizing BinaryPhase = "rollback_finalizing"
 	BinaryRollingBack        BinaryPhase = "rolling_back"
 )
+
+// BinaryFailure preserves the forward failure across rollback and recovery.
+type BinaryFailure struct {
+	Reason string `json:"reason"`
+	Step   string `json:"step"`
+	Name   string `json:"name"`
+	Detail string `json:"detail"`
+}
 
 type BinaryIntent struct {
 	OpID           string          `json:"op_id"`
@@ -70,6 +79,8 @@ type BinaryIntent struct {
 	StagedComplete bool            `json:"staged_complete"`
 	BackupWork     *BinaryWork     `json:"backup_work,omitempty"`
 	RestoreFrom    *BinaryInode    `json:"restore_from,omitempty"`
+	SwitchComplete bool            `json:"switch_complete,omitempty"`
+	Failure        *BinaryFailure  `json:"failure,omitempty"`
 	RollbackStep   string          `json:"rollback_step"`
 	Record         json.RawMessage `json:"record"`
 	RecordHandled  bool            `json:"record_handled,omitempty"`
