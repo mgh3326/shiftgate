@@ -75,3 +75,48 @@ func TestCLIFollowRepositoryAndPlatformValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestCLIFollowBeforeDeployInvalidConfig(t *testing.T) {
+	for _, tc := range []struct{ hook, field string }{
+		{"{command: [systemctl]}", "command"},
+		{"{command: []}", "command"},
+		{"{command: [/bin/true], timeout: 5s}", "timeout"},
+		{"{command: [/bin/true], timeout: 31m}", "timeout"},
+	} {
+		t.Run(tc.hook, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "services.yaml")
+			if err := os.WriteFile(path, []byte(followCLIConfig+"    follow: {before_deploy: "+tc.hook+"}\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			code, out := (cli{t: t, config: path}).run("follow", "web", "--tag", "main")
+			if code != 78 || !strings.Contains(out, "follow.before_deploy."+tc.field) {
+				t.Fatalf("want exit 78 and %s validation, got %d: %s", tc.field, code, out)
+			}
+		})
+	}
+}
+
+func TestCLIFollowHookRejectsIncompleteStatusGate(t *testing.T) {
+	for _, status := range []string{
+		"github: ''",
+		"require_status: null",
+		"recheck: 30s",
+		"recheck: 5m",
+		"recheck: null",
+		"github: '', require_status: null",
+		"<<: {github: '', require_status: null}",
+	} {
+		t.Run(status, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "services.yaml")
+			cfg := followCLIConfig + "    follow: {before_deploy: {command: [/bin/sh]}, " + status + "}\n"
+			if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// A bad tag forces a local exit if config validation lets the block through.
+			code, out := (cli{t: t, config: path}).run("follow", "web", "--tag", "invalid/tag")
+			if code != 78 || !strings.Contains(out, "follow.github") || !strings.Contains(out, "follow.require_status") {
+				t.Fatalf("want exit 78 for incomplete status gate, got %d: %s", code, out)
+			}
+		})
+	}
+}
