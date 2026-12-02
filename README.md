@@ -548,6 +548,54 @@ binaries:
     timeout: 45m
 ```
 
+#### Self-follow
+
+A host can keep its own `shiftgate` current with the binary follow above. The
+config lists the binary with a `preflight` hook; the other keys are the same as
+in the example above:
+
+```yaml
+binaries:
+  - name: shiftgate
+    record: off
+    github: mgh3326/shiftgate
+    asset: shiftgate-linux-arm64
+    require_status: [deploy-ok]
+    recheck: 5m
+    version: ["/usr/local/libexec/shiftgate/release-version.sh", "{candidate}"]
+    layout: {file: /usr/local/bin/shiftgate}
+    hooks:
+      preflight: [["/usr/local/libexec/shiftgate/preflight.sh", "{candidate}"]]
+    keep: 3
+    timeout: 15m
+```
+
+Install the three scripts from `examples/self`, then the units from
+`examples/systemd`:
+
+```sh
+sudo install -d /usr/local/libexec/shiftgate
+sudo install -m 0755 examples/self/release-version.sh /usr/local/libexec/shiftgate/release-version.sh
+sudo install -m 0755 examples/self/preflight.sh /usr/local/libexec/shiftgate/preflight.sh
+sudo install -m 0755 examples/self/notify-version-change.sh /usr/local/libexec/shiftgate/notify-version-change.sh
+sudo install -m 0644 examples/systemd/shiftgate-follow-self.service examples/systemd/shiftgate-follow-self.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now shiftgate-follow-self.timer
+```
+
+- `preflight.sh` renders both binaries with `render --dry-run` (each render is
+  retried 6 times, 10 s apart, for the host lock) and requires identical output,
+  identical service state (generation excluded) and no pending operation.
+  Any other result holds the release, except exit 75 (host lock busy): that is
+  a wait, retried on a later tick with no hold.
+- The timer runs `follow shiftgate` 15 minutes after each run; exit 75 (another
+  operation holds the lock) counts as success.
+- While it installs, the root `state_dir` host lock keeps container deploys,
+  `render` and `prune` out (S2 in [the release-binary design](docs/release-binary-follow.md)).
+- The notifier is off in the unit file. Uncomment its lines in
+  `shiftgate-follow-self.service` to send one `info` event per version change,
+  to the lane named there.
+
 ### Push-based CI over SSH (alternative)
 
 [`examples/github-actions/shiftgate-deploy.yml`](examples/github-actions/shiftgate-deploy.yml)

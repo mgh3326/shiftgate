@@ -352,17 +352,28 @@ func (r *binaryRun) runBinary(ctx context.Context, op, tag string) (*BinaryResul
 			return nil, r.finishFailure(ctx, p, "bad_version", "4", "version", err)
 		}
 	}
+	// Preflight runs before the host lock (design table 2: step 5 preflight,
+	// step 6 host lock), so it inherits only the service lock.
+	for _, argv := range r.bin.Hooks.Preflight {
+		rc := r.hook(ctx, p, "forward", "preflight", argv, 0)
+		if rc == CodeLocked {
+			// A busy host lock is a wait, not a failure: no hold, no failure notice (design table row 6).
+			r.removeDownload(p)
+			if op == "follow" {
+				return r.result(FollowWaiting, p.Tag, "preflight"), nil
+			}
+			return nil, fail(CodeLocked, "%s %s: preflight: host lock busy", r.bin.Name, p.Tag)
+		}
+		if rc != 0 {
+			return nil, r.finishFailure(ctx, p, "preflight_failed", "5", "preflight", fmt.Errorf("preflight rc %d", rc))
+		}
+	}
 	host, err := r.Store.LockHost(true, r.hostWait())
 	if err != nil {
 		r.removeDownload(p)
 		return nil, lockErr(err)
 	}
 	r.host = host
-	for _, argv := range r.bin.Hooks.Preflight {
-		if rc := r.hook(ctx, p, "forward", "preflight", argv, 0); rc != 0 {
-			return nil, r.finishFailure(ctx, p, "preflight_failed", "5", "preflight", fmt.Errorf("preflight rc %d", rc))
-		}
-	}
 	if rc := r.hook(ctx, p, "forward", "gate", r.bin.Hooks.Gate, 0); rc != 0 {
 		r.removeDownload(p)
 		return r.gateResult(p, rc)

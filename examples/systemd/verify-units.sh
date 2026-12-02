@@ -24,7 +24,9 @@ docker run --rm \
       shiftgate-check.timer \
       shiftgate-prune.service \
       shiftgate-prune.timer \
-      shiftgate-notify@.service; do
+      shiftgate-notify@.service \
+      shiftgate-follow-self.service \
+      shiftgate-follow-self.timer; do
       case "$unit" in
         shiftgate-follow@.service)
           instance=shiftgate-follow@web.service
