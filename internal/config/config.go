@@ -306,9 +306,7 @@ func Parse(b []byte) (*File, error) {
 		}
 		bin.defaults()
 	}
-	if err := f.readFollowStatusKeys(&doc); err != nil {
-		return nil, fmt.Errorf("services.yaml: %w", err)
-	}
+	f.readFollowStatusKeys(&doc)
 	f.defaults()
 	if err := f.validate(); err != nil {
 		return nil, fmt.Errorf("services.yaml: %w", err)
@@ -317,51 +315,87 @@ func Parse(b []byte) (*File, error) {
 }
 
 // readFollowStatusKeys distinguishes omitted keys from explicit blank or null
-// values. The typed decode above still enforces the schema, and decoding the
-// key nodes handles YAML aliases and merges with the decoder's normal rules.
-func (f *File) readFollowStatusKeys(doc *yaml.Node) error {
-	var keys struct {
-		Services []struct {
-			Follow struct {
-				GitHub        yaml.Node `yaml:"github"`
-				RequireStatus yaml.Node `yaml:"require_status"`
-				Recheck       yaml.Node `yaml:"recheck"`
-			} `yaml:"follow"`
-		} `yaml:"services"`
-	}
-	if err := doc.Decode(&keys); err != nil {
-		return err
-	}
-	for i, service := range keys.Services {
+// values. The typed decode above still enforces the schema. Key presence comes
+// from the parsed node tree, so reading it adds no decode that could trip the
+// decoder's alias-ratio limit on a document the strict decode accepted.
+func (f *File) readFollowStatusKeys(doc *yaml.Node) {
+	services := sequenceItems(mapValue(doc, "services"))
+	for i, service := range services {
+		if i >= len(f.Services) {
+			break
+		}
 		if follow := f.Services[i].Follow; follow != nil {
-			follow.statusKeysPresent = !service.Follow.GitHub.IsZero() || !service.Follow.RequireStatus.IsZero() || !service.Follow.Recheck.IsZero()
+			node := mapValue(service, "follow")
+			follow.statusKeysPresent = mapValue(node, "github") != nil || mapValue(node, "require_status") != nil || mapValue(node, "recheck") != nil
+		}
+	}
+}
+
+// validateRecordSettingOverrides checks every record override, found through
+// aliases and merges without decoding the document again.
+func validateRecordSettingOverrides(doc *yaml.Node) error {
+	for _, section := range []string{"services", "binaries"} {
+		for _, item := range sequenceItems(mapValue(doc, section)) {
+			if err := validateRecordSettingOverride(mapValue(item, "record")); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
-// yaml.v3 skips UnmarshalYAML for null nodes, so decode only the effective
-// override fields and pass their nodes to RecordSetting after alias/merge resolution.
-func validateRecordSettingOverrides(doc *yaml.Node) error {
-	var overrides struct {
-		Services []struct {
-			Record yaml.Node `yaml:"record"`
-		} `yaml:"services"`
-		Binaries []struct {
-			Record yaml.Node `yaml:"record"`
-		} `yaml:"binaries"`
+func resolveNode(n *yaml.Node) *yaml.Node {
+	for n != nil && n.Kind == yaml.AliasNode {
+		n = n.Alias
 	}
-	if err := doc.Decode(&overrides); err != nil {
-		return err
+	if n != nil && n.Kind == yaml.DocumentNode {
+		if len(n.Content) == 0 {
+			return nil
+		}
+		return resolveNode(n.Content[0])
 	}
-	for i := range overrides.Services {
-		if err := validateRecordSettingOverride(&overrides.Services[i].Record); err != nil {
-			return err
+	return n
+}
+
+func sequenceItems(n *yaml.Node) []*yaml.Node {
+	if n = resolveNode(n); n == nil || n.Kind != yaml.SequenceNode {
+		return nil
+	}
+	return n.Content
+}
+
+// mapValue returns the node of key in the mapping n, resolving aliases and
+// "<<" merges as the decoder does (an explicit key beats a merged one, and an
+// earlier merge beats a later one). It returns nil when the key is absent.
+func mapValue(n *yaml.Node, key string) *yaml.Node {
+	return mapValueSeen(n, key, map[*yaml.Node]bool{})
+}
+
+func mapValueSeen(n *yaml.Node, key string, seen map[*yaml.Node]bool) *yaml.Node {
+	n = resolveNode(n)
+	if n == nil || n.Kind != yaml.MappingNode || seen[n] {
+		return nil
+	}
+	seen[n] = true
+	var merges []*yaml.Node
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		k, v := n.Content[i], n.Content[i+1]
+		switch {
+		case k.Kind == yaml.ScalarNode && k.Tag == "!!merge":
+			merges = append(merges, v)
+		case k.Kind == yaml.ScalarNode && k.Value == key:
+			return v
 		}
 	}
-	for i := range overrides.Binaries {
-		if err := validateRecordSettingOverride(&overrides.Binaries[i].Record); err != nil {
-			return err
+	for _, m := range merges {
+		sources := []*yaml.Node{m}
+		if r := resolveNode(m); r != nil && r.Kind == yaml.SequenceNode {
+			sources = r.Content
+		}
+		for _, src := range sources {
+			if v := mapValueSeen(src, key, seen); v != nil {
+				return v
+			}
 		}
 	}
 	return nil

@@ -393,3 +393,31 @@ func TestFollowBeforeDeployConfig(t *testing.T) {
 		})
 	}
 }
+
+// A document the strict decode accepts must not fail a later pass over the
+// same keys: many literal args dilute the strict decode's alias ratio, while a
+// long chain of merged services is nearly all alias expansion.
+func TestParseAliasHeavyConfig(t *testing.T) {
+	const chain, args = 380, 100000
+	var b strings.Builder
+	b.WriteString("haproxy: {allowed_binds: [\"127.0.0.1\"]}\nservices:\n")
+	b.WriteString("  - &a0 {name: s0, image: ghcr.io/example/s, binds: [\"127.0.0.1:20000\"], ports: {blue: 30000, green: 30001}, health: {http: /healthz}}\n")
+	for i := 1; i < chain; i++ {
+		fmt.Fprintf(&b, "  - &a%d {<<: *a%d, name: s%d, binds: [\"127.0.0.1:%d\"], ports: {blue: %d, green: %d}}\n", i, i-1, i, 20000+i, 30000+2*i, 30001+2*i)
+	}
+	b.WriteString("  - name: last\n    image: ghcr.io/example/last\n    binds: [\"127.0.0.1:29999\"]\n    ports: {blue: 39000, green: 39001}\n    health: {http: /healthz}\n    follow:\n      <<: {github: example/last, require_status: [ci], recheck: 1m}\n      before_deploy:\n        command: [/bin/true")
+	for i := 0; i < args; i++ {
+		fmt.Fprintf(&b, ", a%d", i)
+	}
+	b.WriteString("]\n")
+	f, err := config.Parse([]byte(b.String()))
+	if err != nil {
+		t.Fatalf("alias-heavy config: %v", err)
+	}
+	if len(f.Services) != chain+1 {
+		t.Fatalf("alias-heavy config: %d services", len(f.Services))
+	}
+	if last := f.Services[chain].Follow; !last.ChecksStatus() {
+		t.Fatalf("merged follow keys must still select the status gate: %+v", last)
+	}
+}

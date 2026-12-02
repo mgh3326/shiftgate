@@ -217,3 +217,44 @@ func TestFollowBeforeDeployStatusErrorInvalidatesStaleGate(t *testing.T) {
 		t.Fatalf("follow after tag moved back = %+v, %v, requests = %d", r, err, requests.Load())
 	}
 }
+
+// A waiting verdict whose save fails at the directory sync is already renamed
+// into place. The failed run must not write the released hold back over it.
+func TestFollowBeforeDeployWaitingSyncFailureDoesNotReviveHold(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	h := newHarness(t)
+	reg := withRegistry(t, h)
+	followWithStatuses(t, h, func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"statuses":[]}`)
+	})
+	setBeforeDeploy(h, time.Minute, "/bin/sh", "-c", "exit 0")
+	h.docker.imageInfo[digest(2)] = docker.ImageInfo{Revision: revision1, Source: followSource}
+	if err := h.store.Save(&state.State{
+		Service: "web",
+		Hold:    &state.Hold{Digest: digest(3), Reason: "rolled_back"},
+		Gate:    &state.FollowGate{Digest: digest(3), Verdict: deploy.FollowWaiting, Reason: "pending", CheckedAt: time.Now()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reg.push("main", digest(2))
+
+	// Write and search without read: the temp file and rename succeed, and
+	// the directory sync (which opens the directory) fails.
+	dir := filepath.Dir(h.store.Path("web"))
+	if err := os.Chmod(dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	_, err := follow(t, h)
+	if restore := os.Chmod(dir, 0o700); restore != nil {
+		t.Fatal(restore)
+	}
+	if deploy.ExitCode(err) != 1 || err == nil || !strings.Contains(err.Error(), "write follow gate") {
+		t.Fatalf("follow = %v, want the gate write failure", err)
+	}
+	got := h.state()
+	if got.Hold != nil || got.Gate == nil || got.Gate.Digest != digest(2) || got.Gate.Reason != "status_pending:deploy-ok" {
+		t.Fatalf("state after the failed sync: hold=%+v gate=%+v; want the new waiting verdict and no hold", got.Hold, got.Gate)
+	}
+}
