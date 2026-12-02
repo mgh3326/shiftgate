@@ -1073,8 +1073,10 @@ func TestBinaryPreflightBeforeHostLock(t *testing.T) {
 	dir := filepath.Dir(f.path)
 	hostLock := filepath.Join(f.gate.Store.Dir, "host.lock")
 	preflight, gate := filepath.Join(dir, "preflight"), filepath.Join(dir, "gate")
-	f.write(preflight, fmt.Sprintf("#!/bin/sh\nexec flock -n %q true\n", hostLock), 0o700)
-	f.write(gate, fmt.Sprintf("#!/bin/sh\nif flock -n %q true; then exit 90; fi\n", hostLock), 0o700)
+	// perl, not flock(1): macOS runners have no flock command.
+	tryLock := fmt.Sprintf(`perl -MFcntl=:flock -e 'open(my $f, ">>", $ARGV[0]) or exit 2; exit(flock($f, LOCK_EX|LOCK_NB) ? 0 : 1)' %q`, hostLock)
+	f.write(preflight, "#!/bin/sh\nexec "+tryLock+"\n", 0o700)
+	f.write(gate, "#!/bin/sh\nif "+tryLock+"; then exit 90; fi\n", 0o700)
 	b.Hooks.Preflight = [][]string{{preflight}}
 	b.Hooks.Gate = []string{gate}
 	f.follow(0, FollowDeployed, "")
