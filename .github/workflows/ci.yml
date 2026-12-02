@@ -81,6 +81,16 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
 
+  self-kit:
+    # The self-follow shell tests (examples/self). Nothing else runs them, so
+    # they are a pull-request job of their own, next to the Go checks.
+    if: ${{ github.event_name == 'pull_request' }}
+    name: self-follow kit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash examples/self/test-self.sh
+
   main-stage:
     # The manual ref path for the main stage. A local reusable workflow is read
     # from this commit, so it runs on a branch even before it is on main.

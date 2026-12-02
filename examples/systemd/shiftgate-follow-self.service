@@ -1,0 +1,20 @@
+[Unit]
+Description=shiftgate self-follow: install a newer shiftgate release
+Wants=network-online.target
+After=network-online.target
+# The pi enables the notifier: uncomment this line and the three marked below.
+#OnFailure=shiftgate-notify@%n.service
+
+[Service]
+Type=oneshot
+# The pi enables the notifier: uncomment RuntimeDirectory and the two
+# notify-version-change.sh lines together, with the OnFailure line above.
+#RuntimeDirectory=shiftgate
+ExecStart=/usr/local/bin/shiftgate --config /etc/shiftgate/services.yaml follow shiftgate
+#ExecStartPre=/usr/local/libexec/shiftgate/notify-version-change.sh pre auto_trader-design /run/shiftgate/self-before.version
+#ExecStartPost=/usr/local/libexec/shiftgate/notify-version-change.sh post auto_trader-design /run/shiftgate/self-before.version at-api at-mcp ft-board
+# `follow shiftgate` exits 75 when the install is held, locked or not due yet.
+SuccessExitStatus=75
+# The binaries[].timeout (15m) for download and install, plus up to two
+# preflight renders with their retries (about 3m). See README, Self-follow.
+TimeoutStartSec=20min
