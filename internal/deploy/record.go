@@ -127,7 +127,13 @@ func runHostCommand(ctx context.Context, argv []string, timeout time.Duration, s
 	commandArgs := append([]string{"-c", hostCommandWrapper, "shiftgate-host-command"}, argv...)
 	cmd := exec.CommandContext(commandCtx, "/bin/sh", commandArgs...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.ExtraFiles = append([]*os.File{readyWrite}, inherited...)
+	files := []*os.File{readyWrite}
+	for _, f := range inherited {
+		if f != nil {
+			files = append(files, f)
+		}
+	}
+	cmd.ExtraFiles = files
 	ready := make(chan struct{})
 	var readyErr error
 	cmd.Cancel = func() error {

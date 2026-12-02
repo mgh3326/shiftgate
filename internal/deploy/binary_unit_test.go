@@ -41,9 +41,10 @@ func TestBinaryUnitDeployment(t *testing.T) {
 	dir := filepath.Dir(f.path)
 	trace, hook := filepath.Join(dir, "trace"), filepath.Join(dir, "hook")
 	f.write(hook, fmt.Sprintf(`#!/bin/sh
-: <&4 && : <&5 || exit 78
+: <&4 || exit 78
 name=$1
 shift
+[ "$name" = preflight ] || : <&5 || exit 78
 case "$name" in
 	preflight) [ "$("$3")" = v1.1.0 ] && [ "$("$4")" = v1.0.0 ] || exit 79;;
 	restart) [ "$("$3")" = v1.1.0 ] || exit 80;;
@@ -1059,4 +1060,21 @@ binaries:
 	_ = lock.Unlock()
 	f.recoverUnit(1)
 	f.assertInstalled("v1.0.0")
+}
+
+// Preflight runs before the host lock, so a preflight that takes that lock
+// itself succeeds; the gate still runs under the host lock.
+func TestBinaryPreflightBeforeHostLock(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.old()
+	b := f.gate.Cfg.Binary("tool")
+	dir := filepath.Dir(f.path)
+	hostLock := filepath.Join(f.gate.Store.Dir, "host.lock")
+	preflight, gate := filepath.Join(dir, "preflight"), filepath.Join(dir, "gate")
+	f.write(preflight, fmt.Sprintf("#!/bin/sh\nexec flock -n %q true\n", hostLock), 0o700)
+	f.write(gate, fmt.Sprintf("#!/bin/sh\nif flock -n %q true; then exit 90; fi\n", hostLock), 0o700)
+	b.Hooks.Preflight = [][]string{{preflight}}
+	b.Hooks.Gate = []string{gate}
+	f.follow(0, FollowDeployed, "")
+	f.assertInstalled("v1.1.0")
 }

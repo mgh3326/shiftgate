@@ -62,7 +62,8 @@ for side in installed candidate; do
 done
 
 # A binary entry has no .state: its whole status (pending, hold, ...) is compared.
-project='[.[] | {name, state: (if .state then (.state | del(.generation)) else del(.name) end)}]'
+# Other entries compare their state only, since their live fields (servers, uptime) change.
+project='[.[] | {name, state: (if .kind == "binary" then del(.name) else (.state | del(.generation)) end)}]'
 # (b)
 if [[ $(jq -cS "$project" "$tmp/installed.status") != "$(jq -cS "$project" "$tmp/candidate.status")" ]]; then
   fail "state differs between the installed binary and the candidate"

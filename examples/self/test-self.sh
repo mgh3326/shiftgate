@@ -108,6 +108,9 @@ pinst=$(make_fixture pf-pending-inst v0.7.0 "$RENDER_OK" "$PENDING")
 pf "$pinst" "$(make_fixture pf-pending v0.8.0 "$RENDER_OK" "$PENDING")"
 expect_fail 'operation is pending on: at-mcp'
 
+# A stateless service's live fields (servers, uptime) are not part of the state comparison.
+pf "$(make_fixture pf-live-inst v0.7.0 "$RENDER_OK" '[{"name":"web","servers":{"a":"UP"}}]')" "$(make_fixture pf-live v0.8.0 "$RENDER_OK" '[{"name":"web","servers":{"a":"DOWN"}}]')"
+[[ $rc == 0 ]]
 # A binary entry has no .state: its top-level pending counts, and its whole status is compared.
 BIN='[{"name":"shiftgate","kind":"binary","installed_tag":"v0.7.0"}]'
 pf "$(make_fixture pf-bin-pending-inst v0.7.0 "$RENDER_OK" '[{"name":"shiftgate","kind":"binary","pending":{"op":"forward"}}]')" "$(make_fixture pf-bin-pending v0.8.0 "$RENDER_OK" '[{"name":"shiftgate","kind":"binary","pending":{"op":"forward"}}]')"
