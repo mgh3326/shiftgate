@@ -82,8 +82,7 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
 
   self-kit:
-    # The self-follow shell tests (examples/self). Nothing else runs them, so
-    # they are a pull-request job of their own, next to the Go checks.
+    # Self-follow shell tests (examples/self); nothing else runs them.
     if: ${{ github.event_name == 'pull_request' }}
     name: self-follow kit
     runs-on: ubuntu-latest

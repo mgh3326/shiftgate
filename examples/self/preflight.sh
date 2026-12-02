@@ -61,14 +61,15 @@ for side in installed candidate; do
   fi
 done
 
-project='[.[] | {name, state: (.state | del(.generation))}]'
+# A binary entry has no .state: its whole status (pending, hold, ...) is compared.
+project='[.[] | {name, state: (if .state then (.state | del(.generation)) else del(.name) end)}]'
 # (b)
 if [[ $(jq -cS "$project" "$tmp/installed.status") != "$(jq -cS "$project" "$tmp/candidate.status")" ]]; then
   fail "state differs between the installed binary and the candidate"
 fi
 
 # (c)
-pending=$(jq -r '.[] | select(.state.pending != null) | .name' \
+pending=$(jq -r '.[] | select((.state.pending // .pending) != null) | .name' \
   "$tmp/installed.status" "$tmp/candidate.status" | sort -u | paste -sd, -)
 if [[ -n $pending ]]; then
   fail "an operation is pending on: $pending"

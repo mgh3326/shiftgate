@@ -2,7 +2,7 @@
 Description=shiftgate self-follow: install a newer shiftgate release
 Wants=network-online.target
 After=network-online.target
-# The pi enables the notifier: uncomment this line and the three marked below.
+# The notifier lines below are enabled on the pi only.
 #OnFailure=shiftgate-notify@%n.service
 
 [Service]

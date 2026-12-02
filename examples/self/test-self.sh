@@ -108,6 +108,13 @@ pinst=$(make_fixture pf-pending-inst v0.7.0 "$RENDER_OK" "$PENDING")
 pf "$pinst" "$(make_fixture pf-pending v0.8.0 "$RENDER_OK" "$PENDING")"
 expect_fail 'operation is pending on: at-mcp'
 
+# A binary entry has no .state: its top-level pending counts, and its whole status is compared.
+BIN='[{"name":"shiftgate","kind":"binary","installed_tag":"v0.7.0"}]'
+pf "$(make_fixture pf-bin-pending-inst v0.7.0 "$RENDER_OK" '[{"name":"shiftgate","kind":"binary","pending":{"op":"forward"}}]')" "$(make_fixture pf-bin-pending v0.8.0 "$RENDER_OK" '[{"name":"shiftgate","kind":"binary","pending":{"op":"forward"}}]')"
+expect_fail 'operation is pending on: shiftgate'
+pf "$(make_fixture pf-bin-inst v0.7.0 "$RENDER_OK" "$BIN")" "$(make_fixture pf-bin v0.8.0 "$RENDER_OK" '[{"name":"shiftgate","kind":"binary","installed_tag":"v0.7.0","hold":{"reason":"x"}}]')"
+expect_fail 'state differs'
+
 never=$(make_fixture pf-never v0.8.0 "$RENDER_OK" "$STATUS_OK")
 printf 'always' > "$tmp/pf-never/render.fail"
 pf "$inst" "$never"
@@ -171,6 +178,14 @@ reset_log
 SHIFTGATE_INSTALLED=$new bash "$notify" post auto_trader-design "$tmp/none" 2> "$tmp/nt.err"
 [[ $(emits) -eq 0 ]]
 grep -q 'no version recorded' "$tmp/nt.err"
+
+# A binary entry reports its own top-level pending state.
+bin=$(make_fixture nt-bin v0.8.0 '' '[{"name":"shiftgate","kind":"binary","pending":{"op":"forward"}}]')
+reset_log
+printf 'v0.7.0\n' > "$before"
+SHIFTGATE_INSTALLED=$bin bash "$notify" post auto_trader-design "$before" shiftgate
+[[ $(emits) -eq 1 ]]
+grep -q '; shiftgate:pending$' "$FAKE_PANEWIRE_LOG"
 
 # An unreadable status still announces the change, as status unavailable.
 reset_log
