@@ -544,6 +544,59 @@ binaries:
     timeout: 45m
 ```
 
+#### Self-follow
+
+A host can keep its own `shiftgate` current with the binary follow above. The
+config lists the binary with a `preflight` hook; the other keys are the same as
+in the example above:
+
+```yaml
+binaries:
+  - name: shiftgate
+    record: off
+    github: mgh3326/shiftgate
+    asset: shiftgate-linux-arm64
+    require_status: [deploy-ok]
+    recheck: 5m
+    version: ["/usr/local/libexec/shiftgate/release-version.sh", "{candidate}"]
+    layout: {file: /usr/local/bin/shiftgate}
+    hooks:
+      preflight: [["/usr/local/libexec/shiftgate/preflight.sh", "{candidate}"]]
+    keep: 3
+    timeout: 15m
+```
+
+Install the three scripts from `examples/self`, then the units from
+`examples/systemd`:
+
+```sh
+sudo install -d /usr/local/libexec/shiftgate
+sudo install -m 0755 examples/self/release-version.sh /usr/local/libexec/shiftgate/release-version.sh
+sudo install -m 0755 examples/self/preflight.sh /usr/local/libexec/shiftgate/preflight.sh
+sudo install -m 0755 examples/self/notify-version-change.sh /usr/local/libexec/shiftgate/notify-version-change.sh
+sudo install -m 0644 examples/systemd/shiftgate-follow-self.service examples/systemd/shiftgate-follow-self.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now shiftgate-follow-self.timer
+```
+
+- `preflight.sh` renders the candidate and the installed binary with
+  `render --dry-run`, retrying each render 6 times 10 s apart because render
+  takes the host lock. It requires identical render output, identical service
+  state (generation excluded) and no pending operation; any other result holds
+  the release. It reads `SHIFTGATE_INSTALLED`, `SHIFTGATE_CONFIG` and the retry
+  settings from its environment.
+- `shiftgate-follow-self.timer` runs `follow shiftgate` 15 minutes after each
+  run ends, with a 2-minute random delay. The service treats exit 75 (another
+  operation holds the lock) as success; the next tick tries again.
+- While a self-follow install runs it holds root's `state_dir` host lock, so
+  container deploys, `render` and `prune` wait for it or exit 75 (S2 in
+  [the release-binary design](docs/release-binary-follow.md)).
+- The notifier is off in the unit file. On a host that wants it, uncomment the
+  `OnFailure`, `RuntimeDirectory` and the two `notify-version-change.sh` lines
+  in `shiftgate-follow-self.service`. Each version change then sends one `info`
+  event to the lane named there, with the old and new version and each
+  service's state.
+
 ### Push-based CI over SSH (alternative)
 
 [`examples/github-actions/shiftgate-deploy.yml`](examples/github-actions/shiftgate-deploy.yml)

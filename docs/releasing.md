@@ -33,27 +33,27 @@ on a host to try it there.
 
 ## How hosts get it
 
-No workflow connects to a host. On each host, the fleet updater
-(`fleet-update`) reads the latest release, or the tag pinned for that host.
-It verifies the asset against `SHA256SUMS` and swaps the binary atomically.
-It keeps the old binary as `shiftgate.prev` and restarts the owning service. If
-the version or service check fails, it restores `shiftgate.prev`.
+No workflow connects to a host. A host with the self-follow units (README,
+Self-follow) checks the latest published release itself, every 15 minutes.
+`shiftgate follow shiftgate` checks the release, its required commit statuses
+and the asset checksum before it replaces the binary, and it runs the
+`preflight` hook on the candidate first. It keeps the previous copies (`keep`)
+for `rollback`. A host without the timer keeps its binary until someone runs
+`shiftgate deploy shiftgate --release vX.Y.Z` on it.
 
 ## Pin, hold, roll back
 
-- **Pin or hold:** set `version=vX.Y.Z` on the host's line in the fleet-update
-  manifest. Remove the pin to follow `latest` again.
-- **Roll back the fleet:** pin the previous good tag. Alternatively, mark the
-  bad release as a pre-release or delete it, so that `latest` points to the
-  previous release on the next run.
-- **Roll back one host now:** copy the previous binary to a temporary file in
-  the same directory and rename it over `shiftgate`. A rename works while the
-  service still runs the old file, whereas copying onto a running executable
-  fails on Linux with `ETXTBSY`:
-  ```sh
-  cp -p ~/.local/bin/shiftgate.prev ~/.local/bin/shiftgate.new
-  mv -f ~/.local/bin/shiftgate.new ~/.local/bin/shiftgate
-  ```
-  Restart the owning service and check that it is active and that the
-  version command prints the old tag. Then pin that tag, so that the next
-  run does not reinstall the bad release.
+Each host is changed on its own. There is no fleet manifest and no fleet-wide
+command.
+
+- **Hold:** `shiftgate hold shiftgate --reason TEXT` pauses automatic follow on
+  that host. `shiftgate unhold shiftgate` resumes it.
+- **Pin a release:** `shiftgate deploy shiftgate --release vX.Y.Z` installs
+  that release. Automatic follow still runs afterwards, so hold the host to keep
+  it there. Unhold it to return to following the latest release.
+- **Roll back one host:** `shiftgate hold shiftgate --reason TEXT`, then
+  `shiftgate rollback shiftgate`. The rollback installs the newest kept release.
+  The hold stops follow from reinstalling the release that was rolled back.
+  Check the result with `shiftgate status shiftgate`. After an install that was
+  interrupted, run `shiftgate recover shiftgate`.
+- **Roll back the fleet:** repeat the one-host rollback on each host.

@@ -13,7 +13,7 @@ Type=oneshot
 ExecStart=/usr/local/bin/shiftgate --config /etc/shiftgate/services.yaml follow shiftgate
 #ExecStartPre=/usr/local/libexec/shiftgate/notify-version-change.sh pre auto_trader-design /run/shiftgate/self-before.version
 #ExecStartPost=/usr/local/libexec/shiftgate/notify-version-change.sh post auto_trader-design /run/shiftgate/self-before.version at-api at-mcp ft-board
-# `follow shiftgate` exits 75 when the install is held, locked or not due yet.
+# `follow shiftgate` exits 75 when another operation holds the lock.
 SuccessExitStatus=75
 # The binaries[].timeout (15m) for download and install, plus up to two
 # preflight renders with their retries (about 3m). See README, Self-follow.
