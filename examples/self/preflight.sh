@@ -1,20 +1,13 @@
 #!/usr/bin/env bash
 # S1 preflight for a self-follow install (docs/release-binary-follow.md, row S1).
-#
-#   usage: preflight.sh <candidate>
-#
-# Runs as the binaries[].hooks.preflight command, before the candidate is
-# staged. The installed binary is $SHIFTGATE_INSTALLED (default
-# /usr/local/bin/shiftgate); when $SHIFTGATE_CONFIG is set, both binaries read
-# that services.yaml, otherwise their default. Exit 0 only when:
-#   (a) `render --dry-run` prints the same bytes for the installed binary and the
-#       candidate;
-#   (b) `status --json` has the same [{name, state}] for both, with generation
-#       removed from each state;
-#   (c) no service in either status has a pending operation.
-# A `render --dry-run` that fails takes the host lock, so each render is retried:
-# SHIFTGATE_PREFLIGHT_RETRIES more times after the first attempt (default 6),
-# SHIFTGATE_PREFLIGHT_RETRY_DELAY seconds apart (default 10).
+#   usage: preflight.sh <candidate>     (binaries[].hooks.preflight)
+# Exit 0 only when the installed binary ($SHIFTGATE_INSTALLED, default
+# /usr/local/bin/shiftgate) and the candidate agree: (a) `render --dry-run`
+# prints the same bytes; (b) `status --json` has the same [{name, state}], with
+# generation removed; (c) no service has a pending operation. Each render is
+# retried SHIFTGATE_PREFLIGHT_RETRIES times (default 6) after a failure, waiting
+# SHIFTGATE_PREFLIGHT_RETRY_DELAY seconds (default 10): render takes the host
+# lock. $SHIFTGATE_CONFIG, when set, is passed to both binaries as --config.
 set -euo pipefail
 
 if (($# != 1)); then

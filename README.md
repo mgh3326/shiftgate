@@ -579,23 +579,17 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now shiftgate-follow-self.timer
 ```
 
-- `preflight.sh` renders the candidate and the installed binary with
-  `render --dry-run`, retrying each render 6 times 10 s apart because render
-  takes the host lock. It requires identical render output, identical service
-  state (generation excluded) and no pending operation; any other result holds
-  the release. It reads `SHIFTGATE_INSTALLED`, `SHIFTGATE_CONFIG` and the retry
-  settings from its environment.
-- `shiftgate-follow-self.timer` runs `follow shiftgate` 15 minutes after each
-  run ends, with a 2-minute random delay. The service treats exit 75 (another
-  operation holds the lock) as success; the next tick tries again.
-- While a self-follow install runs it holds root's `state_dir` host lock, so
-  container deploys, `render` and `prune` wait for it or exit 75 (S2 in
-  [the release-binary design](docs/release-binary-follow.md)).
-- The notifier is off in the unit file. On a host that wants it, uncomment the
-  `OnFailure`, `RuntimeDirectory` and the two `notify-version-change.sh` lines
-  in `shiftgate-follow-self.service`. Each version change then sends one `info`
-  event to the lane named there, with the old and new version and each
-  service's state.
+- `preflight.sh` renders both binaries with `render --dry-run` (each render is
+  retried 6 times, 10 s apart, for the host lock) and requires identical output,
+  identical service state (generation excluded) and no pending operation.
+  Any other result holds the release.
+- The timer runs `follow shiftgate` 15 minutes after each run; exit 75 (another
+  operation holds the lock) counts as success.
+- While it installs, the root `state_dir` host lock keeps container deploys,
+  `render` and `prune` out (S2 in [the release-binary design](docs/release-binary-follow.md)).
+- The notifier is off in the unit file. Uncomment its lines in
+  `shiftgate-follow-self.service` to send one `info` event per version change,
+  to the lane named there.
 
 ### Push-based CI over SSH (alternative)
 
