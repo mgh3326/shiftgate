@@ -161,3 +161,68 @@ if bash "$root/preflight.sh" > /dev/null 2>&1; then
 fi
 
 printf 'PASS: preflight passes on identical output and fails on render, state, pending, and exhausted retries\n'
+
+# ------------------------------------------------------- version-change notifier
+notify=$root/notify-version-change.sh
+export FAKE_PANEWIRE_LOG=$tmp/panewire.log
+STATUS_NOTIFY='[{"name":"at-api","state":{"generation":7}},{"name":"at-mcp","state":{"generation":3,"hold":{"digest":"sha256:x"}}},{"name":"ft-board","state":{"generation":9}}]'
+old=$(make_fixture nt-old v0.7.0 '' "$STATUS_NOTIFY")
+new=$(make_fixture nt-new v0.8.0 '' "$STATUS_NOTIFY")
+same=$(make_fixture nt-same v0.8.0 '' "$STATUS_NOTIFY")
+broken=$(make_fixture nt-broken v0.8.0 '' '{not json')
+before=$tmp/nt-before
+
+reset_log() { : > "$FAKE_PANEWIRE_LOG"; unset FAKE_PANEWIRE_RC; }
+emits() { grep -c '^emit ' "$FAKE_PANEWIRE_LOG" || true; }
+
+# A change emits exactly one event, with old -> new and the service states.
+reset_log
+SHIFTGATE_INSTALLED=$old bash "$notify" pre auto_trader-design "$before"
+[[ $(cat "$before") == v0.7.0 ]]
+[[ $(emits) -eq 0 ]]
+SHIFTGATE_INSTALLED=$new bash "$notify" post auto_trader-design "$before" at-api at-mcp ft-board
+[[ $(emits) -eq 1 ]]
+grep -qF -- '--lane auto_trader-design --type info --event-id shiftgate-self-v0.8.0-' "$FAKE_PANEWIRE_LOG"
+grep -qF -- '--text shiftgate v0.7.0 -> v0.8.0; at-api:ok, at-mcp:held, ft-board:ok' "$FAKE_PANEWIRE_LOG"
+
+# Named services are the only ones summarised.
+reset_log
+SHIFTGATE_INSTALLED=$new bash "$notify" post auto_trader-design "$before" at-api
+[[ $(emits) -eq 1 ]]
+grep -qF -- '--text shiftgate v0.7.0 -> v0.8.0; at-api:ok' "$FAKE_PANEWIRE_LOG"
+! grep -q 'at-mcp' "$FAKE_PANEWIRE_LOG"
+
+# No change: no event.
+reset_log
+printf 'v0.8.0\n' > "$before"
+SHIFTGATE_INSTALLED=$same bash "$notify" post auto_trader-design "$before" at-api
+[[ $(emits) -eq 0 ]]
+
+# A failing panewire never fails the unit.
+reset_log
+printf 'v0.7.0\n' > "$before"
+export FAKE_PANEWIRE_RC=1
+SHIFTGATE_INSTALLED=$new bash "$notify" post auto_trader-design "$before" > "$tmp/nt.out" 2> "$tmp/nt.err"
+unset FAKE_PANEWIRE_RC
+[[ $(emits) -eq 1 ]]
+grep -q 'panewire emit failed' "$tmp/nt.err"
+
+# A missing before-file is logged, not guessed at.
+reset_log
+SHIFTGATE_INSTALLED=$new bash "$notify" post auto_trader-design "$tmp/no-such-before" > /dev/null 2> "$tmp/nt.err"
+[[ $(emits) -eq 0 ]]
+grep -q 'no version recorded' "$tmp/nt.err"
+
+# An unreadable status still announces the change, with status unavailable.
+reset_log
+printf 'v0.7.0\n' > "$before"
+SHIFTGATE_INSTALLED=$broken bash "$notify" post auto_trader-design "$before" at-api
+[[ $(emits) -eq 1 ]]
+grep -qF -- 'shiftgate v0.7.0 -> v0.8.0; status unavailable' "$FAKE_PANEWIRE_LOG"
+
+if bash "$notify" pre auto_trader-design > /dev/null 2>&1; then
+  printf 'notifier accepted a missing before-file argument\n' >&2
+  exit 1
+fi
+
+printf 'PASS: notifier emits once on a change, nothing without one, and exits 0 when panewire fails\n'
