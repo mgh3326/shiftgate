@@ -586,7 +586,8 @@ sudo systemctl enable --now shiftgate-follow-self.timer
 - `preflight.sh` renders both binaries with `render --dry-run` (each render is
   retried 6 times, 10 s apart, for the host lock) and requires identical output,
   identical service state (generation excluded) and no pending operation.
-  Any other result holds the release.
+  Any other result holds the release, except exit 75 (host lock busy): that is
+  a wait, retried on a later tick with no hold.
 - The timer runs `follow shiftgate` 15 minutes after each run; exit 75 (another
   operation holds the lock) counts as success.
 - While it installs, the root `state_dir` host lock keeps container deploys,

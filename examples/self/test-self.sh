@@ -27,7 +27,7 @@ case "${1:-}" in
     fail=$(cat "$dir/render.fail" 2> /dev/null || true)
     if [[ $fail == always || (-n $fail && $calls -le $fail) ]]; then
       printf 'render: host lock held\n' >&2
-      exit 75
+      exit "$(cat "$dir/render.rc" 2> /dev/null || echo 75)"
     fi
     cat "$dir/render.out"
     ;;
@@ -122,7 +122,16 @@ never=$(make_fixture pf-never v0.8.0 "$RENDER_OK" "$STATUS_OK")
 printf 'always' > "$tmp/pf-never/render.fail"
 pf "$inst" "$never"
 expect_fail 'render of the candidate failed after 7 attempts'
+[[ $rc == 75 ]]
 [[ $(wc -c < "$tmp/pf-never/render.calls") -eq 7 ]]
+
+# A render that fails for any other reason is a real mismatch: exit 1, not a wait.
+nonlock=$(make_fixture pf-nonlock v0.8.0 "$RENDER_OK" "$STATUS_OK")
+printf 'always' > "$tmp/pf-nonlock/render.fail"
+printf '1' > "$tmp/pf-nonlock/render.rc"
+pf "$inst" "$nonlock"
+[[ $rc == 1 ]]
+expect_fail 'render of the candidate failed after 7 attempts'
 
 flaky=$(make_fixture pf-flaky v0.8.0 "$RENDER_OK" "$STATUS_OK")
 printf '2' > "$tmp/pf-flaky/render.fail"

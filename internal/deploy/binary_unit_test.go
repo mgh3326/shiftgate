@@ -44,6 +44,8 @@ func TestBinaryUnitDeployment(t *testing.T) {
 : <&4 || exit 78
 name=$1
 shift
+# Preflight runs before the host lock, so host fd 5 is absent there: this is the
+# acceptance item 5 fixture exception (PR #33).
 [ "$name" = preflight ] || : <&5 || exit 78
 case "$name" in
 	preflight) [ "$("$3")" = v1.1.0 ] && [ "$("$4")" = v1.0.0 ] || exit 79;;
@@ -1077,4 +1079,33 @@ func TestBinaryPreflightBeforeHostLock(t *testing.T) {
 	b.Hooks.Gate = []string{gate}
 	f.follow(0, FollowDeployed, "")
 	f.assertInstalled("v1.1.0")
+}
+
+// A preflight that finds the host lock busy waits: a follow tick returns
+// waiting with no hold and no staged files, the installed binary is unchanged,
+// and a later tick installs once contention clears. An explicit deploy exits 75.
+func TestBinaryPreflightLockBusyWaits(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.old()
+	b := f.gate.Cfg.Binary("tool")
+	busy := filepath.Join(filepath.Dir(f.path), "busy")
+	f.write(busy, "", 0o600)
+	b.Hooks.Preflight = [][]string{{"/bin/sh", "-c", fmt.Sprintf("[ -e %q ] || exit 0; rm -f %q; exit 75", busy, busy)}}
+	f.follow(0, FollowWaiting, "preflight")
+	f.assertInstalled("v1.0.0")
+	if s := f.state(); s.Hold != nil {
+		t.Fatalf("busy preflight wrote a hold: %+v", s.Hold)
+	}
+	staged, err := filepath.Glob(filepath.Join(filepath.Dir(f.path), config.BinaryWorkPrefix(f.path)+"*"))
+	if err != nil || len(staged) != 0 {
+		t.Fatalf("staging files remain: %v, %v", staged, err)
+	}
+	f.follow(0, FollowDeployed, "")
+	f.assertInstalled("v1.1.0")
+	f.write(busy, "", 0o600)
+	f.latest = "v1.2.0"
+	f.release(f.latest, binaryScript(f.latest))
+	if _, err := f.gate.DeployBinary(t.Context(), "tool", "v1.2.0"); ExitCode(err) != 75 {
+		t.Fatalf("explicit deploy while preflight is busy = %v, want exit 75", err)
+	}
 }

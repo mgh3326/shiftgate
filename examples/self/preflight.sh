@@ -33,12 +33,19 @@ fail() {
 }
 
 # render BIN OUT LABEL: writes the dry-run render to OUT, retrying on failure.
+# Exit 75 (the host lock stayed busy) is a wait for the timer, not a failure.
 render() {
-  local bin=$1 out=$2 label=$3 try=0 last
-  until "$bin" ${config_args[@]+"${config_args[@]}"} render --dry-run > "$out" 2> "$tmp/render.err"; do
+  local bin=$1 out=$2 label=$3 try=0 rc code last
+  while :; do
+    rc=0
+    "$bin" ${config_args[@]+"${config_args[@]}"} render --dry-run > "$out" 2> "$tmp/render.err" || rc=$?
+    ((rc == 0)) && return 0
     if ((try >= retries)); then
       last=$(tail -n 1 "$tmp/render.err")
-      fail "render of the $label failed after $((try + 1)) attempts: ${last:-no output}"
+      code=1
+      ((rc == 75)) && code=75
+      printf 'preflight: render of the %s failed after %d attempts: %s\n' "$label" "$((try + 1))" "${last:-no output}" >&2
+      exit "$code"
     fi
     try=$((try + 1))
     sleep "$retry_delay"
