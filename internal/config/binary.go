@@ -360,7 +360,7 @@ func (b *Binary) validate(bad func(string, ...any)) {
 		bad("%s: version must contain {candidate}", where)
 	}
 	for _, token := range []string{"{pid}", "{unit}"} {
-		if slices.ContainsFunc(b.Version, func(arg string) bool { return strings.Contains(arg, token) }) {
+		if slices.ContainsFunc(b.Version, func(arg string) bool { return hasBarePlaceholder(arg, token) }) {
 			bad("%s: placeholder %s is not valid for version", where, token)
 		}
 	}
@@ -370,6 +370,22 @@ func (b *Binary) validate(bad func(string, ...any)) {
 	}
 	if b.Timeout.D() <= 0 || *b.Keep < 0 {
 		bad("%s: timeout must be positive and keep must not be negative", where)
+	}
+}
+
+// hasBarePlaceholder reports whether arg holds token not written as a shell
+// expansion: a "$" directly before the brace passes through literally.
+func hasBarePlaceholder(arg, token string) bool {
+	for i := 0; ; {
+		at := strings.Index(arg[i:], token)
+		if at < 0 {
+			return false
+		}
+		at += i
+		if at == 0 || arg[at-1] != '$' {
+			return true
+		}
+		i = at + len(token)
 	}
 }
 

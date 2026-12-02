@@ -496,8 +496,11 @@ gap and needs them. Refused configurations exit 78.
   unit is down, verifies it, and holds `interrupted`. After the switch it rolls
   back as above.
 - A `before_start` that returned 0 is journaled and does not run again when a
-  rollback resumes. One whose result was not journaled runs again with the
-  same `{op_id}`, so such a command must accept a repeat.
+  rollback resumes on a stopped unit. One whose result was not journaled runs
+  again with the same `{op_id}`. If the resumed rollback finds the unit
+  running, it stops the unit again and runs every `before_start` again with
+  the same `{op_id}`, journaled or not. Every `before_start` must therefore
+  accept a repeat.
 
 For versioned executables, set `layout.symlink` in place of `layout.file`.
 Use an existing, canonical, symlink-free `dir` dedicated to one configured
