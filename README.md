@@ -331,9 +331,13 @@ The source repository must match `follow.github` case-insensitively.
 A mismatch returns `waiting (source_mismatch)` without a GitHub request.
 Shiftgate requests statuses from the configured repository. Every listed
 commit status context must report `success` in the same response before
-deployment. Shiftgate requests GitHub's maximum page size of 100. A required
-context absent from that response keeps the digest waiting, including when it
-appears on a later page.
+deployment. Shiftgate requests GitHub's maximum page size of 100. When a
+required context is absent from the first page and GitHub reports more
+statuses, shiftgate reads further pages, up to 10. Every page must report the
+same commit and total; otherwise, or when 10 pages end with a required
+context unseen and more statuses left, the result is
+`waiting (status_unreadable)`. A required context absent from the whole list
+keeps the digest waiting as pending.
 Missing labels, pending or failed statuses, and GitHub read errors produce
 `waiting` with exit 0. Shiftgate stores the waiting result in `state.json`
 and reuses it for that digest until `recheck` elapses. A new digest gets a

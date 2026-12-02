@@ -134,6 +134,10 @@ func (f *releaseFixture) write(path, content string, mode os.FileMode) {
 	if err := os.WriteFile(path, []byte(content), mode); err != nil {
 		f.t.Fatal(err)
 	}
+	// WriteFile applies the umask; tests assert exact modes.
+	if err := os.Chmod(path, mode); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 func (f *releaseFixture) keptPath(tag string) string {
