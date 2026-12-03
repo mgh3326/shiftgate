@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -339,8 +340,20 @@ func (g *Gate) deployLocked(ctx context.Context, ss *session, digest string, alr
 	return g.flipAndCommit(ctx, ss)
 }
 
-// Rollback promotes the previous colour's existing container again.
+// Rollback promotes the previous colour's existing container again. It refuses
+// when that container was started from another run spec than the current
+// config gives; RollbackStaleSpec promotes it anyway.
 func (g *Gate) Rollback(ctx context.Context, name string) (*Result, error) {
+	return g.rollback(ctx, name, false)
+}
+
+// RollbackStaleSpec is Rollback without the run spec comparison. The swap
+// record carries a warning that the comparison was skipped.
+func (g *Gate) RollbackStaleSpec(ctx context.Context, name string) (*Result, error) {
+	return g.rollback(ctx, name, true)
+}
+
+func (g *Gate) rollback(ctx context.Context, name string, staleSpec bool) (*Result, error) {
 	svc, err := g.blueGreen(name)
 	if err != nil {
 		return nil, err
@@ -369,11 +382,17 @@ func (g *Gate) Rollback(ctx context.Context, name string) (*Result, error) {
 	case !owned(c, svc, prev.Color) || c.Labels[docker.LabelDigest] != prev.Digest:
 		return nil, fail(CodeFailed, "rollback refused: container %s does not carry %s/%s@%s", pname, svc.Name, prev.Color, short(prev.Digest))
 	}
+	var warnings []string
+	if staleSpec {
+		warnings = []string{"rollback --stale-spec: " + pname + " was promoted without comparing its run spec with the current config"}
+	} else if err := g.checkRunSpec(svc, prev, pname, c); err != nil {
+		return nil, err
+	}
 	if err := g.precheck(ctx, svc); err != nil {
 		return nil, err
 	}
 	op := &state.Intent{OpID: state.NewOpID(), Op: "rollback", Phase: state.PhaseStarting,
-		From: cur.Active, To: prev, StartedAt: g.now()}
+		From: cur.Active, To: prev, StartedAt: g.now(), Warnings: warnings}
 	cur.Pending = op
 	if err := g.Store.Save(cur); err != nil {
 		return nil, fail(CodeFailed, "write intent: %v", err)
@@ -391,6 +410,25 @@ func (g *Gate) Rollback(ctx context.Context, name string) (*Result, error) {
 		return nil, g.abort(ss, "target_not_running", err, true)
 	}
 	return g.flipAndCommit(ctx, ss)
+}
+
+// checkRunSpec compares the spec label of the previous colour's container with
+// the one the current config gives for it. A container without the label was
+// created by an older shiftgate: that is a warning, not a refusal.
+func (g *Gate) checkRunSpec(svc *config.Service, prev state.Slot, pname string, c docker.Container) error {
+	have, labelled := c.Labels[docker.LabelSpec]
+	if !labelled {
+		g.logf("%s: warning: run spec of %s unknown (created before %s)", svc.Name, pname, docker.LabelSpec)
+		return nil
+	}
+	if have == RunSpec(svc, prev.Color, prev.Digest).Labels[docker.LabelSpec] {
+		return nil
+	}
+	return fail(CodeFailed, "rollback refused: container %s was started from another run spec than the current config gives "+
+		"(env, args, run_args, env_files paths, network or log options changed since); "+
+		"`shiftgate rollback %s --stale-spec` promotes it as it is; "+
+		"to go back to %s with the current config, run `shiftgate deploy %s --digest %s`",
+		pname, svc.Name, short(prev.Digest), svc.Name, prev.Digest)
 }
 
 // verifyTarget re-inspects the target after the health check: the probe
@@ -431,7 +469,7 @@ func (g *Gate) abort(ss *session, result string, cause error, stopTarget bool) e
 	if err := g.Store.Save(cur); err != nil {
 		return fail(CodeRecovery, "%s: %v; and clearing the intent failed: %v", result, cause, err)
 	}
-	g.audit(ss, op, result, cause, nil)
+	g.audit(ss, op, result, cause, op.Warnings)
 	return fail(CodeFailed, "%s %s: %s: %v (the previous colour keeps serving)", op.Op, svc.Name, result, cause)
 }
 
@@ -624,7 +662,8 @@ func (g *Gate) commit(ctx context.Context, ss *session) (*Result, error) {
 			op.Op, svc.Name, to.Color, err, svc.Name)
 	}
 	g.logf("%s: %s now serves %s", svc.Name, to.Color, short(to.Digest))
-	res := &Result{Service: svc.Name, Op: op.Op, OpID: op.OpID, From: op.From, To: to, PullReport: op.PullReport}
+	res := &Result{Service: svc.Name, Op: op.Op, OpID: op.OpID, From: op.From, To: to, PullReport: op.PullReport,
+		Warnings: slices.Clone(op.Warnings)}
 	if op.PullReport != nil && op.PullReport.Warning != "" {
 		res.Warnings = append(res.Warnings, op.PullReport.Warning)
 	}
@@ -806,6 +845,9 @@ func RunSpec(svc *config.Service, c config.Color, digest string) docker.RunSpec 
 	for _, a := range svc.Args {
 		spec.Args = append(spec.Args, expand(a))
 	}
+	// The label is the fingerprint of the spec built so far; rollback compares
+	// it with the spec the current config gives (see checkRunSpec).
+	spec.Labels[docker.LabelSpec] = spec.Fingerprint()
 	return spec
 }
 

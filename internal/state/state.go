@@ -56,6 +56,9 @@ type Intent struct {
 	PullReport *docker.PullReport `json:"pull_report,omitempty"`
 	// OpLog is the file holding captured pre_deploy output, if any.
 	OpLog string `json:"op_log,omitempty"`
+	// Warnings are copied to the swap record when the operation ends, so a
+	// recovered operation keeps them too.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // Hold stops `follow` from deploying one digest again: the digest a
