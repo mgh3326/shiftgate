@@ -5,6 +5,8 @@ package docker
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +26,9 @@ const (
 	LabelDigest  = "shiftgate.digest"
 	// LabelRole marks a container that is not a colour (pre_deploy).
 	LabelRole = "shiftgate.role"
+	// LabelSpec holds RunSpec.Fingerprint of the spec a colour was started
+	// from: a digest only, never the values themselves.
+	LabelSpec = "shiftgate.spec"
 )
 
 // RunSpec is everything `docker run` needs for one colour.
@@ -42,6 +47,46 @@ type RunSpec struct {
 	LogOpts []string
 	// OneShot runs in the foreground with --rm and no restart policy.
 	OneShot bool
+}
+
+// Fingerprint is the value of LabelSpec for s: "sha256:" plus the hash of the
+// canonical JSON of the spec, with the LabelSpec label itself left out. Maps
+// encode with sorted keys and nil lists or maps equal empty ones, so the same
+// config always gives the same value. Only the digest leaves this function.
+func (s RunSpec) Fingerprint() string {
+	c := s
+	c.Labels = map[string]string{}
+	for k, v := range s.Labels {
+		if k != LabelSpec {
+			c.Labels[k] = v
+		}
+	}
+	c.Env = nonNilMap(s.Env)
+	c.EnvFiles = nonNilList(s.EnvFiles)
+	c.RunArgs = nonNilList(s.RunArgs)
+	c.Args = nonNilList(s.Args)
+	c.LogOpts = nonNilList(s.LogOpts)
+	b, err := json.Marshal(c)
+	if err != nil {
+		// Unreachable: the spec holds only strings, bools, maps and slices.
+		panic("docker: encode run spec: " + err.Error())
+	}
+	sum := sha256.Sum256(b)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func nonNilMap(m map[string]string) map[string]string {
+	if m == nil {
+		return map[string]string{}
+	}
+	return m
+}
+
+func nonNilList(l []string) []string {
+	if l == nil {
+		return []string{}
+	}
+	return l
 }
 
 // Container is what Inspect reports.
