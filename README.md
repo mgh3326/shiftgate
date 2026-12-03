@@ -56,13 +56,27 @@ root or as a dedicated `deploy` user in the `docker` and `haproxy` groups.
 | Command | What it does |
 |---|---|
 | `shiftgate deploy <svc> --digest sha256:…` | Pull `image@digest`, start the idle colour, wait for health (bounded), set it `ready` and wait until HAProxy sees it UP, set the old colour to `drain`, commit state, wait for sessions to reach zero (or `drain_timeout`), set the old colour to `maint`, and `docker stop` it (the container is kept). |
-| `shiftgate rollback <svc>` | Start the kept previous container if it is stopped, health-check it, and flip back. Refused if that container is gone. Running it again rolls forward. |
+| `shiftgate rollback <svc> [--stale-spec]` | Start the kept previous container if it is stopped, health-check it, and flip back. Refused if that container is gone, or if it was started from a run spec the current config no longer gives (see below). `--stale-spec` skips that check. Running it again rolls forward. |
 | `shiftgate recover <svc>` | Resolve an operation that was interrupted mid-flip (exit code 3): finish it or revert it after reading HAProxy's live state, or say why only a person can decide. |
 | `shiftgate follow <svc> --tag <tag>` | Resolve `image:tag` to a digest through the registry HTTP API. If it differs from the active digest, run the normal deploy. A no-op when it is equal, or when the digest is **held** (see below). Exits 75 if another operation holds the service lock. |
 | `shiftgate check [<svc>] [--heal] [--ping-url-env NAME]` | For each blue-green service: the active colour's container runs, its health endpoint answers within `health.timeout`, and HAProxy has it ready and UP. Prints one line per service and exits 1 if any fails. `--heal` restarts the failing active container once and re-checks; it never flips colours. `--ping-url-env` pings the URL in that variable (healthchecks style). |
 | `shiftgate status [--json]` | Show committed state, HAProxy server states and container states per service. `--json` adds per-colour `state`, `digest`, `started_at`, `uptime_seconds` and `restart_count`, and `last_op` (the newest `swaps.log` record) for exporters; see [`docs/monitoring.md`](docs/monitoring.md). |
 | `shiftgate render [--no-reload] [--dry-run] [--allow-wildcard-bind]` | Generate the HAProxy config from `services.yaml` and the committed state, validate it with `haproxy -c`, install it (the previous file is kept as `.previous`) and reload. 성공한 reload 뒤 모든 blue-green backend가 runtime API에 나타날 때까지 `haproxy.reload_wait`만큼 기다립니다. reload 후 exit 1이면 새 config가 live 상태이며, 원복하려면 `<config>.previous`를 복원한 뒤 HAProxy를 다시 reload합니다. |
 | `shiftgate prune [<svc>]` | Remove local images of each service's repository, keeping active, previous, pending, anything a colour container uses, and the newest `keep_digests`. |
+
+**Rollback and the run spec.** Each colour container carries a `shiftgate.spec`
+label: a digest of the run spec it was started from (image, env, args, run_args,
+env_files paths, network and log options). The digest holds no values. Before a
+rollback, shiftgate compares the previous colour's label with the one the current
+config gives. If they differ, the rollback is refused and the message names the
+two ways out: `shiftgate rollback <svc> --stale-spec` promotes the container as
+it is (the swap record carries a warning), and `shiftgate deploy <svc> --digest
+<digest>` builds that digest again from the current config. A container created
+by an older shiftgate has no label; the rollback goes ahead with a warning.
+`status` shows the previous colour as `current`, `stale` or `unknown`. The check
+does not cover env file **contents**: shiftgate passes env files by path and
+never opens them, so a change inside an env file is not detected. After a
+config-only repair, the old colour keeps the old config until a deploy replaces it.
 
 Global flag: `--config FILE` (default `/etc/shiftgate/services.yaml`).
 
@@ -182,7 +196,7 @@ similar. With `follow.require_status` enabled, `run_args` also refuses
 `--platform` and the `shiftgate follow` process requires
 `DOCKER_DEFAULT_PLATFORM` to be unset or empty. Inspection and both Docker
 runs use the host's variant. `pre_deploy.args` supplies application arguments
-after the image name.
+after the image name. The health path should fail when the service cannot do its work, not only when the process answers: a `/healthz` that ignores the database passed for five hours in the 2026-12-03 outage.
 
 ## Deploy records
 

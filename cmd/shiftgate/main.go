@@ -33,7 +33,7 @@ const usage = `usage: shiftgate [--config FILE] <command> [flags]
 
 commands:
   deploy <service> --digest sha256:…   pull, start the idle colour, health-check, flip, drain, stop the old colour
-  rollback <service>                   flip back to the previous colour's kept container
+  rollback <service> [--stale-spec]    flip back to the previous colour's kept container (--stale-spec skips the run spec check)
   recover <service>                    resolve an operation interrupted mid-flip
   follow <service> --tag TAG           resolve image:TAG in the registry; deploy it when the digest changed
   check [<service>] [--heal] [--ping-url-env NAME]
@@ -127,18 +127,27 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		res, err2 = g.Deploy(ctx, name, *digest)
 		printResult(stdout, res)
 	case "rollback":
+		staleSpec := fs.Bool("stale-spec", false, "promote the previous colour's container without comparing its run spec with the current config")
 		name, ok := oneService(fs, rest, stderr)
 		if !ok {
 			return deploy.CodeUsage
 		}
 		if cfg.Binary(name) != nil {
+			if *staleSpec {
+				fmt.Fprintln(stderr, "shiftgate: --stale-spec applies to service rollback only")
+				return deploy.CodeUsage
+			}
 			var res *deploy.BinaryResult
 			res, err2 = g.RollbackBinary(ctx, name)
 			printBinaryResult(stdout, cmd, res)
 			break
 		}
 		var res *deploy.Result
-		res, err2 = g.Rollback(ctx, name)
+		if *staleSpec {
+			res, err2 = g.RollbackStaleSpec(ctx, name)
+		} else {
+			res, err2 = g.Rollback(ctx, name)
+		}
 		printResult(stdout, res)
 	case "recover":
 		name, ok := oneService(fs, rest, stderr)
@@ -467,6 +476,9 @@ func printStatus(w io.Writer, all []deploy.ServiceStatus, asJSON bool) {
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", s.Name, active, digest, prev, swap, result,
 			joinMap(func(v deploy.ServerStatus) string { return v.Admin + "/" + v.Op }, s.Servers), joinMap(func(v string) string { return v }, s.Containers))
+		if s.PreviousSpec != "" {
+			fmt.Fprintf(tw, "  previous spec: %s\t\t\t\t\t\t\t\n", s.PreviousSpec)
+		}
 		for _, e := range s.Errors {
 			fmt.Fprintf(tw, "  error: %s\t\t\t\t\t\t\t\n", e)
 		}

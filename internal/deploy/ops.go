@@ -26,6 +26,10 @@ type ServiceStatus struct {
 	Containers map[string]string       `json:"containers,omitempty"`
 	// Colors is the per-colour container detail for exporters.
 	Colors map[string]ColorStatus `json:"colors,omitempty"`
+	// PreviousSpec says whether the rollback target's container still runs the
+	// run spec the current config gives: current | stale | unknown. Empty when
+	// no rollback is available.
+	PreviousSpec string `json:"previous_spec,omitempty"`
 	// LastOp is the newest swaps.log record: deploy, rollback, recover or
 	// heal, with its result.
 	LastOp *state.SwapRecord `json:"last_op,omitempty"`
@@ -92,6 +96,9 @@ func (g *Gate) Status(ctx context.Context) []ServiceStatus {
 				}
 			}
 		}
+		if st := ss.State; st != nil && st.Previous != nil && st.RollbackAvailable {
+			ss.PreviousSpec = g.previousSpec(ctx, s, *st.Previous)
+		}
 		if g.Router != nil {
 			st, err := g.Router.Servers(ctx, s.Backend)
 			if err != nil {
@@ -117,6 +124,24 @@ func (g *Gate) Status(ctx context.Context) []ServiceStatus {
 		out = append(out, ServiceStatus{Name: bin.Name, Binary: &binary, Errors: binary.Errors})
 	}
 	return out
+}
+
+// previousSpec reads the rollback target's spec label with one inspect. Any
+// failure, or a container without the label, is unknown.
+func (g *Gate) previousSpec(ctx context.Context, svc *config.Service, prev state.Slot) string {
+	c, ok, err := g.Docker.Inspect(ctx, svc.ContainerName(prev.Color))
+	if err != nil || !ok {
+		return "unknown"
+	}
+	have, labelled := c.Labels[docker.LabelSpec]
+	switch {
+	case !labelled:
+		return "unknown"
+	case have == RunSpec(svc, prev.Color, prev.Digest).Labels[docker.LabelSpec]:
+		return "current"
+	default:
+		return "stale"
+	}
 }
 
 // PruneResult lists what prune removed and kept.
