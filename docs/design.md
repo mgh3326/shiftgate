@@ -18,7 +18,7 @@ onto shiftgate.
 | `<state_dir>/host.lock`, `<svc>/lock` | shiftgate | — | every mutating command | `flock(2)`; the kernel releases it if the process dies |
 | generated `haproxy.cfg` | shiftgate | HAProxy | `render`, and the post-commit sync | validated with `haproxy -c` before install |
 | HAProxy runtime state (admin socket) | HAProxy | deploy, rollback, recover, status | deploy, rollback, recover | memory only; lost on reload |
-| Containers `shiftgate-<svc>-<colour>` | Docker | every command | deploy, rollback, `check --heal` (restart only) | labelled `shiftgate.service`, `shiftgate.color`, `shiftgate.digest` |
+| Containers `shiftgate-<svc>-<colour>` | Docker | every command | deploy, rollback, `check --heal` (restart only) | labelled `shiftgate.service`, `shiftgate.color`, `shiftgate.digest`, `shiftgate.spec` (run spec fingerprint) |
 | Container `shiftgate-<svc>-pre-deploy` | Docker | deploy | deploy | one-shot (`--rm`), labelled `shiftgate.service`, `shiftgate.role=pre_deploy`, `shiftgate.digest` |
 | Registry tag → digest | the registry | `follow` | CI (push) | read with an anonymous or `registry_auth_file` bearer token |
 
@@ -71,6 +71,19 @@ A rollback uses the same machine, with one difference: instead of pull and
 run, it checks that the previous colour's container exists and carries the
 recorded digest, and starts it if it is stopped. A rollback never pulls. If
 the previous container is gone, shiftgate refuses.
+
+Before it writes the intent, a rollback also compares the previous
+container's `shiftgate.spec` label with the fingerprint of the run spec the
+current config gives for that colour and digest (`RunSpec.Fingerprint`: a
+SHA-256 of the canonical spec, with env, args, run args, env file paths,
+network, ports and log options). A different value means the container was
+started from another config, for example before a config-only repair, so
+promoting it would restore the old configuration: rollback refuses, exit 1,
+and nothing changes. `rollback --stale-spec` skips the comparison and records
+a warning in the swap record. A container without the label (created by an
+older shiftgate) rolls back with a warning. Env file contents are not covered:
+shiftgate passes env files by path and never opens them. `status` reports the
+comparison as `previous_spec`: `current`, `stale` or `unknown`.
 
 `recover <svc>` resolves a pending intent:
 
