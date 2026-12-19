@@ -128,7 +128,16 @@ deploy-record/v0 with the same 15 keys: `service` = name; `target` = `record.tar
 `<asset>@sha256:<sum>`; `previous_ref` = `<previous asset>@sha256:<previous sum>`
 or the local reference described in the filesystem contract (M12); `release` =
 the tag; `source` = `shiftgate <op> op <op_id>`; `result`, `failed_step`,
-`failed_step_name` from table 2; `job_id`, `approval_ref` null; `included_prs` `[]`.
+`failed_step_name` from table 2; `job_id`, `approval_ref` null; `included_prs`
+follows the rule below.
+For a release-binary record, `included_prs` is the sorted, unique list of
+GitHub pull request URLs whose merge commits are in the GitHub comparison from
+the previously installed tag commit to `head_sha`, and whose base is the
+repository's default branch. A rollback lists no PRs. The first install, an
+unknown previous commit, an unreadable or truncated GitHub response, or a
+lookup timeout sends `[]` and logs one reason; it does not change the deploy
+result. The lookup shares the configured record-hook timeout. Container
+records continue to send `[]`.
 
 ## 4. Commands
 

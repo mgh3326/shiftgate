@@ -96,7 +96,7 @@ func (r *binaryRun) stopUnit(ctx context.Context, p *state.BinaryIntent, phase s
 func (r *binaryRun) reenterStopIfRunning(ctx context.Context, p *state.BinaryIntent) error {
 	status, err := r.readUnit(ctx)
 	if err != nil {
-		return r.failUnitRollback(p, "rollback_"+p.RollbackStep, p.RollbackStep, err)
+		return r.failUnitRollback(ctx, p, "rollback_"+p.RollbackStep, p.RollbackStep, err)
 	}
 	if status.stopped() {
 		return nil

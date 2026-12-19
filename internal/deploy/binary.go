@@ -499,7 +499,7 @@ func (r *binaryRun) install(ctx context.Context, p *state.BinaryIntent) (*Binary
 	r.cur.Install(p.Candidate)
 	r.cur.Gate = nil
 	p.Phase = state.BinaryFinalizing
-	if err := r.prepareRecord(p, "success", "", "", ""); err != nil {
+	if err := r.prepareRecord(ctx, p, "success", "", "", ""); err != nil {
 		return nil, r.recoveryError("save finalizing intent: %v", err)
 	}
 	r.checkpoint(checkpointFinalizing)
@@ -665,10 +665,10 @@ func (r *binaryRun) recoveryError(format string, args ...any) error {
 	return fail(CodeRecovery, "%s: %s; run shiftgate recover %s", r.bin.Name, fmt.Sprintf(format, args...), r.bin.Name)
 }
 
-func (r *binaryRun) prepareRecord(p *state.BinaryIntent, outcome, reason, step, stepName string) error {
+func (r *binaryRun) prepareRecord(ctx context.Context, p *state.BinaryIntent, outcome, reason, step, stepName string) error {
 	r.cur.LastOp = &state.BinaryOp{OpID: p.OpID, Op: p.Op, Tag: p.Tag, Result: outcome, Reason: reason}
 	if len(p.Record) == 0 && !p.RecordHandled {
-		payload, err := r.binaryRecordPayload(p, outcome, step, stepName)
+		payload, err := r.binaryRecordPayload(ctx, p, outcome, step, stepName)
 		if err != nil {
 			return err
 		}
@@ -677,14 +677,25 @@ func (r *binaryRun) prepareRecord(p *state.BinaryIntent, outcome, reason, step, 
 	return r.saveIntent(p)
 }
 
-func (r *binaryRun) binaryRecordPayload(p *state.BinaryIntent, outcome, step, stepName string) (json.RawMessage, error) {
+func (r *binaryRun) binaryRecordPayload(ctx context.Context, p *state.BinaryIntent, outcome, step, stepName string) (json.RawMessage, error) {
 	if r.Cfg.Record == nil || bool(r.bin.Record) {
 		return nil, nil
+	}
+	includedPRs := []string{}
+	if p.Op != "rollback" {
+		lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.Cfg.Record.Timeout.D())
+		prs, lookupReason := r.includedPRs(lookupCtx, p.Previous, p.Candidate.Commit)
+		cancel()
+		if lookupReason != "" {
+			r.logf("%s: included_prs unavailable: %s", r.bin.Name, lookupReason)
+		} else {
+			includedPRs = prs
+		}
 	}
 	record := deployRecord{
 		Schema: "deploy-record/v0", Service: r.bin.Name, Target: r.Cfg.Record.Target,
 		DeployedAt: r.now().Format(time.RFC3339Nano), Source: fmt.Sprintf("shiftgate %s op %s", p.Op, p.OpID),
-		HeadSHA: p.Candidate.Commit, Release: &p.Tag, IncludedPRs: []string{}, Result: outcome,
+		HeadSHA: p.Candidate.Commit, Release: &p.Tag, IncludedPRs: includedPRs, Result: outcome,
 	}
 	if ref := releaseRef(&p.Candidate); ref != nil {
 		record.DeployedRef = *ref

@@ -76,6 +76,18 @@ binaries:
 	web := httptest.NewServer(http.HandlerFunc(f.serveWeb))
 	t.Cleanup(web.Close)
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/owner/repo" {
+			fmt.Fprint(w, `{"default_branch":"main"}`)
+			return
+		}
+		if strings.Contains(r.URL.Path, "/compare/") {
+			fmt.Fprint(w, `{"total_commits":0,"commits":[]}`)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/pulls") {
+			fmt.Fprint(w, `[]`)
+			return
+		}
 		f.requests.Add(1)
 		f.api.Add(1)
 		tag, ok := strings.CutPrefix(r.URL.Path, "/repos/owner/repo/commits/")
