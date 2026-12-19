@@ -461,7 +461,7 @@ func (r *binaryRun) failUnitRollback(ctx context.Context, p *state.BinaryIntent,
 		forward = p.Record // Already saved by older forward implementations.
 		if len(forward) == 0 {
 			_, forwardStep := unitForwardFailure(p.FailedStep)
-			forward, err = r.binaryRecordPayload(ctx, p, "failure", forwardStep, p.FailedStep)
+			forward, err = r.binaryRecordPayload(p, "failure", forwardStep, p.FailedStep)
 			if err != nil {
 				return r.recoveryError("encode forward failure record: %v", err)
 			}
@@ -469,7 +469,7 @@ func (r *binaryRun) failUnitRollback(ctx context.Context, p *state.BinaryIntent,
 		p.RecordHandled = true
 	}
 	if last := r.cur.LastOp; last == nil || last.OpID != p.OpID || last.Reason != failed || p.RollbackFailedStep != step {
-		rollback, err = r.binaryRecordPayload(ctx, p, "failure", failed, step)
+		rollback, err = r.binaryRecordPayload(p, "failure", failed, step)
 		if err != nil {
 			return r.recoveryError("encode rollback failure record: %v", err)
 		}

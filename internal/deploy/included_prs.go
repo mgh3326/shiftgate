@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,11 +16,14 @@ import (
 	"github.com/mgh3326/shiftgate/internal/state"
 )
 
+var errGitHubRequestBudget = errors.New("GitHub request budget exhausted")
+
 const (
-	comparePageSize = 100
-	compareMaxPages = 3 // GitHub compare returns at most 250 commits.
-	pullMaxPages    = 10
-	githubReadLimit = 1 << 20
+	comparePageSize   = 100
+	pullMaxPages      = 10
+	githubReadLimit   = 1 << 20
+	lookupMaxRequests = 45 // Leave at least 15 of the 60 anonymous requests for deploy gates.
+	lookupRateReserve = 15
 )
 
 type githubRepository struct {
@@ -34,11 +38,21 @@ type githubCompare struct {
 }
 
 type githubPull struct {
-	Number int        `json:"number"`
-	Merged *time.Time `json:"merged_at"`
-	Base   struct {
+	Number         int        `json:"number"`
+	Merged         *time.Time `json:"merged_at"`
+	MergeCommitSHA string     `json:"merge_commit_sha"`
+	Base           struct {
 		Ref string `json:"ref"`
 	} `json:"base"`
+}
+
+type githubRequestBudget struct {
+	remainingRequests int
+	rateRemaining     int
+}
+
+func newGitHubRequestBudget() *githubRequestBudget {
+	return &githubRequestBudget{remainingRequests: lookupMaxRequests, rateRemaining: -1}
 }
 
 // includedPRs finds merged pull requests represented by commits between the
@@ -69,31 +83,40 @@ func (r *binaryRun) includedPRs(ctx context.Context, previous *state.BinaryRelea
 		},
 	}
 
+	budget := newGitHubRequestBudget()
 	var repo githubRepository
-	if err := githubGetJSON(ctx, &client, baseURL+"/repos/"+r.bin.GitHub, &repo); err != nil {
+	if err := githubGetJSON(ctx, &client, baseURL+"/repos/"+r.bin.GitHub, &repo, budget); err != nil {
 		return nil, "repository read failed"
 	}
 	if repo.DefaultBranch == "" {
 		return nil, "default branch missing"
 	}
 
-	commits, reason := r.githubCompareCommits(ctx, &client, baseURL, baseSHA, headSHA)
+	commits, reason := r.githubCompareCommits(ctx, &client, baseURL, baseSHA, headSHA, budget)
 	if reason != "" {
 		return nil, reason
 	}
 	pulls := make(map[int]struct{})
+	commitSet := make(map[string]struct{}, len(commits))
+	for _, sha := range commits {
+		commitSet[sha] = struct{}{}
+	}
 	for _, sha := range commits {
 		for page := 1; page <= pullMaxPages; page++ {
 			var associated []githubPull
 			path := fmt.Sprintf("%s/repos/%s/commits/%s/pulls?per_page=100&page=%d", baseURL, r.bin.GitHub, url.PathEscape(sha), page)
-			if err := githubGetJSON(ctx, &client, path, &associated); err != nil {
+			if err := githubGetJSON(ctx, &client, path, &associated, budget); err != nil {
+				if errors.Is(err, errGitHubRequestBudget) {
+					return nil, "GitHub request budget exhausted"
+				}
 				return nil, "commit pull request read failed"
 			}
 			if associated == nil {
 				return nil, "commit pull request response invalid"
 			}
 			for _, pull := range associated {
-				if pull.Number > 0 && pull.Merged != nil && pull.Base.Ref == repo.DefaultBranch {
+				_, mergeCommitIncluded := commitSet[pull.MergeCommitSHA]
+				if pull.Number > 0 && pull.Merged != nil && mergeCommitIncluded && pull.Base.Ref == repo.DefaultBranch {
 					pulls[pull.Number] = struct{}{}
 				}
 			}
@@ -114,14 +137,17 @@ func (r *binaryRun) includedPRs(ctx context.Context, previous *state.BinaryRelea
 	return urls, ""
 }
 
-func (r *binaryRun) githubCompareCommits(ctx context.Context, client *http.Client, baseURL, baseSHA, headSHA string) ([]string, string) {
+func (r *binaryRun) githubCompareCommits(ctx context.Context, client *http.Client, baseURL, baseSHA, headSHA string, budget *githubRequestBudget) ([]string, string) {
 	var total int
 	commits := make([]string, 0)
 	seen := make(map[string]struct{})
-	for page := 1; page <= compareMaxPages; page++ {
+	for page := 1; ; page++ {
 		path := fmt.Sprintf("%s/repos/%s/compare/%s...%s?per_page=%d&page=%d", baseURL, r.bin.GitHub, baseSHA, headSHA, comparePageSize, page)
 		var compare githubCompare
-		if err := githubGetJSON(ctx, client, path, &compare); err != nil {
+		if err := githubGetJSON(ctx, client, path, &compare, budget); err != nil {
+			if errors.Is(err, errGitHubRequestBudget) {
+				return nil, "GitHub request budget exhausted"
+			}
 			return nil, "compare read failed"
 		}
 		if page == 1 {
@@ -155,13 +181,17 @@ func (r *binaryRun) githubCompareCommits(ctx context.Context, client *http.Clien
 			return nil, "compare response truncated"
 		}
 	}
-	if len(commits) < total {
-		return nil, "compare response truncated"
-	}
-	return commits, ""
 }
 
-func githubGetJSON(ctx context.Context, client *http.Client, endpoint string, out any) error {
+func githubGetJSON(ctx context.Context, client *http.Client, endpoint string, out any, budgets ...*githubRequestBudget) error {
+	var budget *githubRequestBudget
+	if len(budgets) != 0 {
+		budget = budgets[0]
+		if budget.remainingRequests <= 0 || (budget.rateRemaining >= 0 && budget.rateRemaining <= lookupRateReserve) {
+			return errGitHubRequestBudget
+		}
+		budget.remainingRequests--
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return err
@@ -172,6 +202,11 @@ func githubGetJSON(ctx context.Context, client *http.Client, endpoint string, ou
 		return err
 	}
 	defer resp.Body.Close()
+	if budget != nil {
+		if remaining, err := strconv.Atoi(resp.Header.Get("X-RateLimit-Remaining")); err == nil {
+			budget.rateRemaining = remaining
+		}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("GitHub returned HTTP %d", resp.StatusCode)
 	}

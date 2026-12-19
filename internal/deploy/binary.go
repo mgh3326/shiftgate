@@ -44,13 +44,14 @@ const (
 
 type binaryRun struct {
 	*Gate
-	bin        *config.Binary
-	cur        *state.BinaryState
-	path       string
-	root       installDirectory
-	lock, host *state.Lock
-	records    []binaryRecordAttempt
-	finalizeOp string
+	bin            *config.Binary
+	cur            *state.BinaryState
+	path           string
+	root           installDirectory
+	lock, host     *state.Lock
+	records        []binaryRecordAttempt
+	finalizeOp     string
+	recordDeadline time.Time
 }
 
 type binaryRecordAttempt struct {
@@ -217,7 +218,9 @@ func (g *Gate) runLockedBinary(ctx context.Context, name string, run func(*binar
 	if r.bin.Unit == nil {
 		return result, err
 	}
-	ctx = context.WithoutCancel(ctx)
+	recordCtx, cancelRecord := r.recordContext(context.WithoutCancel(ctx))
+	defer cancelRecord()
+	ctx = recordCtx
 	if len(r.records) == 0 {
 		pendingOp := ""
 		if p := r.cur.Pending; p != nil && !p.RecordHandled {
@@ -668,34 +671,53 @@ func (r *binaryRun) recoveryError(format string, args ...any) error {
 func (r *binaryRun) prepareRecord(ctx context.Context, p *state.BinaryIntent, outcome, reason, step, stepName string) error {
 	r.cur.LastOp = &state.BinaryOp{OpID: p.OpID, Op: p.Op, Tag: p.Tag, Result: outcome, Reason: reason}
 	if len(p.Record) == 0 && !p.RecordHandled {
-		payload, err := r.binaryRecordPayload(ctx, p, outcome, step, stepName)
+		payload, err := r.binaryRecordPayload(p, outcome, step, stepName)
 		if err != nil {
 			return err
 		}
 		p.Record = payload
+		if err := r.saveIntent(p); err != nil {
+			return err
+		}
+		if outcome == "success" && p.Op != "rollback" && payload != nil {
+			r.recordDeadline = time.Now().Add(r.Cfg.Record.Timeout.D())
+			lookupCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), r.recordDeadline)
+			prs, lookupReason := r.includedPRs(lookupCtx, p.Previous, p.Candidate.Commit)
+			cancel()
+			if lookupReason != "" {
+				r.logf("%s: included_prs unavailable: %s", r.bin.Name, lookupReason)
+			} else if len(prs) != 0 {
+				var record deployRecord
+				if err := json.Unmarshal(p.Record, &record); err != nil {
+					return err
+				}
+				record.IncludedPRs = prs
+				payload, err := json.Marshal(record)
+				if err != nil {
+					return err
+				}
+				previousPayload := p.Record
+				p.Record = payload
+				if err := r.saveIntent(p); err != nil {
+					p.Record = previousPayload
+					r.cur.Pending = p
+					r.logf("%s: included_prs unavailable: could not persist lookup result", r.bin.Name)
+				}
+			}
+			return nil
+		}
 	}
 	return r.saveIntent(p)
 }
 
-func (r *binaryRun) binaryRecordPayload(ctx context.Context, p *state.BinaryIntent, outcome, step, stepName string) (json.RawMessage, error) {
+func (r *binaryRun) binaryRecordPayload(p *state.BinaryIntent, outcome, step, stepName string) (json.RawMessage, error) {
 	if r.Cfg.Record == nil || bool(r.bin.Record) {
 		return nil, nil
-	}
-	includedPRs := []string{}
-	if p.Op != "rollback" {
-		lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.Cfg.Record.Timeout.D())
-		prs, lookupReason := r.includedPRs(lookupCtx, p.Previous, p.Candidate.Commit)
-		cancel()
-		if lookupReason != "" {
-			r.logf("%s: included_prs unavailable: %s", r.bin.Name, lookupReason)
-		} else {
-			includedPRs = prs
-		}
 	}
 	record := deployRecord{
 		Schema: "deploy-record/v0", Service: r.bin.Name, Target: r.Cfg.Record.Target,
 		DeployedAt: r.now().Format(time.RFC3339Nano), Source: fmt.Sprintf("shiftgate %s op %s", p.Op, p.OpID),
-		HeadSHA: p.Candidate.Commit, Release: &p.Tag, IncludedPRs: includedPRs, Result: outcome,
+		HeadSHA: p.Candidate.Commit, Release: &p.Tag, IncludedPRs: []string{}, Result: outcome,
 	}
 	if ref := releaseRef(&p.Candidate); ref != nil {
 		record.DeployedRef = *ref
@@ -764,7 +786,9 @@ func (r *binaryRun) finish(ctx context.Context, p *state.BinaryIntent) error {
 		return nil
 	}
 	if attempt && r.bin.Unit == nil {
-		if err := r.deliverOrKeepRecord(context.WithoutCancel(ctx), r.bin.Name, p.OpID, p.Record, r); err != nil {
+		recordCtx, cancelRecord := r.recordContext(context.WithoutCancel(ctx))
+		defer cancelRecord()
+		if err := r.deliverOrKeepRecord(recordCtx, r.bin.Name, p.OpID, p.Record, r); err != nil {
 			return r.recoveryError("persist failed record delivery: %v", err)
 		}
 	}
@@ -776,4 +800,11 @@ func (r *binaryRun) finish(ctx context.Context, p *state.BinaryIntent) error {
 		r.records = append(r.records, binaryRecordAttempt{opID: p.OpID, payload: p.Record})
 	}
 	return nil
+}
+
+func (r *binaryRun) recordContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if r.recordDeadline.IsZero() {
+		return ctx, func() {}
+	}
+	return context.WithDeadline(ctx, r.recordDeadline)
 }

@@ -368,7 +368,7 @@ func TestBinaryUnitRollbackKeepsLegacyForwardRecord(t *testing.T) {
 			p.FailedStep, p.RecordHandled = "ready", tc.delivered
 			r := binaryRun{Gate: f.gate, bin: b, cur: s}
 			var err error
-			p.Record, err = r.binaryRecordPayload(context.Background(), p, "failure", "9", "ready")
+			p.Record, err = r.binaryRecordPayload(p, "failure", "9", "ready")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -686,7 +686,7 @@ func TestBinaryUnitRollbackRecheckTimeoutKeepsJournal(t *testing.T) {
 				st := f.state()
 				r := binaryRun{Gate: f.gate, bin: b, cur: st}
 				var err error
-				st.Pending.Record, err = r.binaryRecordPayload(context.Background(), st.Pending, "failure", "9", "ready")
+				st.Pending.Record, err = r.binaryRecordPayload(st.Pending, "failure", "9", "ready")
 				if err != nil {
 					t.Fatal(err)
 				}
