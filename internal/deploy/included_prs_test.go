@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -79,9 +80,9 @@ func TestBinaryRecordIncludedPRLookupFailsSoft(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newReleaseFixture(t)
-			requests := 0
+			var requests atomic.Int32
 			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-				requests++
+				requests.Add(1)
 				if tc.status != 0 {
 					w.WriteHeader(tc.status)
 					return
@@ -142,8 +143,8 @@ func TestBinaryRecordIncludedPRLookupFailsSoft(t *testing.T) {
 			if got := strings.Count(log.String(), "included_prs unavailable:"); got != 1 || !strings.Contains(log.String(), tc.wantReason) {
 				t.Fatalf("log=%q, want one line naming %q", log.String(), tc.wantReason)
 			}
-			if tc.lowBudget && requests != 1 {
-				t.Fatalf("optional lookup made %d requests with only the reserved quota remaining", requests)
+			if tc.lowBudget && requests.Load() != 1 {
+				t.Fatalf("optional lookup made %d requests with only the reserved quota remaining", requests.Load())
 			}
 		})
 	}
@@ -152,9 +153,9 @@ func TestBinaryRecordIncludedPRLookupFailsSoft(t *testing.T) {
 func TestGitHubComparePaginatesPastThreePages(t *testing.T) {
 	f := newReleaseFixture(t)
 	const total = 325
-	requests := 0
+	var requests atomic.Int32
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		requests++
+		requests.Add(1)
 		page, _ := strconv.Atoi(req.URL.Query().Get("page"))
 		if page == 0 {
 			page = 1
@@ -170,8 +171,8 @@ func TestGitHubComparePaginatesPastThreePages(t *testing.T) {
 	defer api.Close()
 	run := &binaryRun{Gate: f.gate, bin: f.gate.Cfg.Binary("tool")}
 	commits, reason := run.githubCompareCommits(context.Background(), &http.Client{}, api.URL, strings.Repeat("1", 40), strings.Repeat("2", 40), newGitHubRequestBudget())
-	if reason != "" || len(commits) != total || requests != 4 {
-		t.Fatalf("compare pages returned %d commits in %d requests, reason=%q", len(commits), requests, reason)
+	if reason != "" || len(commits) != total || requests.Load() != 4 {
+		t.Fatalf("compare pages returned %d commits in %d requests, reason=%q", len(commits), requests.Load(), reason)
 	}
 }
 
@@ -186,13 +187,13 @@ func TestBinaryRecordRequestBudgetFailsSoftBeforeExhaustingDeployQuota(t *testin
 	f := newReleaseFixture(t)
 	f.old()
 	initIncludedPRState(t, f)
-	requests := 0
+	var requests atomic.Int32
 	shas := make([]string, 57)
 	for i := range shas {
 		shas[i] = fmt.Sprintf("%040x", i+1)
 	}
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		requests++
+		requests.Add(1)
 		switch {
 		case req.URL.Path == "/repos/owner/repo":
 			fmt.Fprint(w, `{"default_branch":"main"}`)
@@ -217,8 +218,8 @@ func TestBinaryRecordRequestBudgetFailsSoftBeforeExhaustingDeployQuota(t *testin
 	if err := json.Unmarshal(p.Record, &record); err != nil {
 		t.Fatal(err)
 	}
-	if len(record.IncludedPRs) != 0 || requests > lookupMaxRequests || !strings.Contains(log.String(), "GitHub request budget exhausted") {
-		t.Fatalf("included_prs=%v requests=%d log=%q", record.IncludedPRs, requests, log.String())
+	if len(record.IncludedPRs) != 0 || requests.Load() > lookupMaxRequests || !strings.Contains(log.String(), "GitHub request budget exhausted") {
+		t.Fatalf("included_prs=%v requests=%d log=%q", record.IncludedPRs, requests.Load(), log.String())
 	}
 }
 
@@ -228,9 +229,9 @@ func TestBinaryRecordLookupAndDeliveryShareDeadline(t *testing.T) {
 	initIncludedPRState(t, f)
 	budget := config.Duration(40 * time.Millisecond)
 	f.gate.Cfg.Record.Timeout = &budget
-	requests := 0
+	var requests atomic.Int32
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		requests++
+		requests.Add(1)
 		<-req.Context().Done()
 	}))
 	defer api.Close()
@@ -245,8 +246,8 @@ func TestBinaryRecordLookupAndDeliveryShareDeadline(t *testing.T) {
 	deliveryCtx, cancel := run.recordContext(context.Background())
 	defer cancel()
 	deadline, ok := deliveryCtx.Deadline()
-	if !ok || !deadline.Equal(run.recordDeadline) || deliveryCtx.Err() != context.DeadlineExceeded || requests != 1 {
-		t.Fatalf("lookup and delivery did not share the expired record deadline: deadline=%v shared=%v err=%v requests=%d", deadline, run.recordDeadline, deliveryCtx.Err(), requests)
+	if !ok || !deadline.Equal(run.recordDeadline) || deliveryCtx.Err() != context.DeadlineExceeded || requests.Load() != 1 {
+		t.Fatalf("lookup and delivery did not share the expired record deadline: deadline=%v shared=%v err=%v requests=%d", deadline, run.recordDeadline, deliveryCtx.Err(), requests.Load())
 	}
 }
 
