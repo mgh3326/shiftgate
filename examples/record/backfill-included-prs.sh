@@ -52,6 +52,9 @@ default_branch=$(gh api "repos/$repo" | jq -er '.default_branch | select(type ==
 while IFS= read -r key; do
   handoffkeep doc get "$key" > "$tmp/document.json"
   jq -er '.body | select(type == "string")' "$tmp/document.json" > "$tmp/record.json"
+  # Older deploy records written by hand may have a body that is not a JSON
+  # object (a note). They are not shiftgate records: skip them.
+  jq -e 'type == "object"' "$tmp/record.json" >/dev/null 2>&1 || continue
   source=$(jq -r '.source // ""' "$tmp/record.json")
   if [[ $source == 'shiftgate '* ]] && jq -e '.included_prs == []' "$tmp/record.json" >/dev/null; then
     head=$(jq -r '.head_sha // empty' "$tmp/record.json")
