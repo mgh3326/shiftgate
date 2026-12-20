@@ -20,6 +20,21 @@ run_locked() {
       if cmp -s "$tmp.body" "$tmp"; then
         return 0
       fi
+      # A backfill can enrich a release-binary record after handoffkeep
+      # accepted it but before shiftgate received the acknowledgment. On retry,
+      # preserve that enriched same-operation record instead of creating a
+      # second timestamp key. Containers and unrelated records do not match.
+      if jq -e --slurpfile incoming "$tmp" '
+        . as $stored
+        | $incoming[0] as $retry
+        | $stored.release != null
+          and ($stored.source | type == "string" and startswith("shiftgate "))
+          and ($retry.included_prs == [])
+          and ($stored.included_prs | type == "array" and length > 0)
+          and (($stored | del(.included_prs)) == ($retry | del(.included_prs)))
+      ' "$tmp.body" >/dev/null 2>&1; then
+        return 0
+      fi
       key=$(jq -nr --arg key "$base_key" --argjson offset "$((offset + 1))" '
         ($key | capture("^(?<prefix>deploy/.*/)(?<stamp>[0-9]{8}T[0-9]{6}Z)$")) as $parts
         | ($parts.stamp | strptime("%Y%m%dT%H%M%SZ") | mktime + $offset

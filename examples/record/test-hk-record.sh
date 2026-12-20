@@ -13,6 +13,47 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir -p "$tmp/bin" "$tmp/locks" "$tmp/store"
+cat > "$tmp/bin/flock" <<'FAKE'
+#!/usr/bin/env python3
+import fcntl
+import os
+import subprocess
+import sys
+import time
+
+args = sys.argv[1:]
+timeout = None
+busy_code = 1
+nonblocking = False
+while args and args[0].startswith("-"):
+    option = args.pop(0)
+    if option == "-w":
+        timeout = float(args.pop(0))
+    elif option == "-E":
+        busy_code = int(args.pop(0))
+    elif option == "-n":
+        nonblocking = True
+    elif option in ("-x", "-s"):
+        pass
+    else:
+        raise SystemExit(2)
+path = args.pop(0)
+if not args:
+    raise SystemExit(2)
+fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+operation = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking or timeout is not None else 0)
+deadline = None if timeout is None else time.monotonic() + timeout
+while True:
+    try:
+        fcntl.flock(fd, operation)
+        break
+    except BlockingIOError:
+        if nonblocking or (deadline is not None and time.monotonic() >= deadline):
+            raise SystemExit(busy_code)
+        time.sleep(0.01)
+raise SystemExit(subprocess.run(args).returncode)
+FAKE
+chmod +x "$tmp/bin/flock"
 cat > "$tmp/bin/handoffkeep" <<'FAKE'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -33,7 +74,7 @@ case "$1 $2" in
       jq -n --arg key "$key" --arg body 'occupied by a different record' '{key:$key,body:$body}'
       exit 0
     fi
-    if [[ ${FAKE_EXISTING_KEY:-} == "$key" ]]; then
+    if [[ ${FAKE_EXISTING_DOC:-} == "$key" ]]; then
       if [[ -n ${FAKE_EXISTING_FILE:-} ]]; then
         jq -n --arg key "$key" --rawfile body "$FAKE_EXISTING_FILE" '{key:$key,body:$body}'
       else
@@ -94,7 +135,7 @@ export SHIFTGATE_RECORD_LOCK_DIR="$tmp/locks"
 export FAKE_LOCK_FILE="$tmp/locks/shiftgate-record-web.lock"
 export FAKE_BARRIER_DIR="$tmp/barrier"
 mkdir -p "$FAKE_BARRIER_DIR"
-unset FAKE_EXIST_ALL FAKE_EXISTING_KEY FAKE_EXISTING_FILE FAKE_LOOKUP_ERROR
+unset FAKE_EXIST_ALL FAKE_EXISTING_DOC FAKE_EXISTING_FILE FAKE_LOOKUP_ERROR
 
 reset_logs() {
   : > "$FAKE_CALLS"
@@ -111,7 +152,7 @@ run_hook
 put:$base" ]]
 cmp -s "$tmp/payload.json" "$FAKE_STORE/deploy_web_20261201T105321Z"
 
-export FAKE_EXISTING_KEY="$base"
+export FAKE_EXISTING_DOC="$base"
 run_hook
 [[ $(cat "$FAKE_CALLS") == "get:$base
 get:$next
@@ -122,7 +163,7 @@ run_hook
 [[ $(cat "$FAKE_CALLS") == "get:$base" ]]
 [[ ! -s "$FAKE_PUTS" ]]
 
-unset FAKE_EXISTING_KEY FAKE_EXISTING_FILE
+unset FAKE_EXISTING_DOC FAKE_EXISTING_FILE
 export FAKE_LOOKUP_ERROR='connection reset at /not_found'
 if run_hook > "$tmp/error.stdout" 2> "$tmp/error.stderr"; then
   printf 'expected lookup failure to exit 1\n' >&2
@@ -188,6 +229,19 @@ fi
 [[ -f "$FAKE_STORE/deploy_web_20261201T105321Z" ]]
 [[ $(find "$FAKE_STORE" -type f | wc -l) -eq 3 ]]
 unset FAKE_DELAY_KEY
+
+reset_logs
+cat > "$tmp/binary-retry.json" <<'JSON'
+{"deployed_at":"2026-12-01T10:53:24Z","service":"web","schema":"deploy-record/v0","source":"shiftgate follow op same-op","release":"v1.2.3","result":"success","included_prs":[]}
+JSON
+jq '.included_prs=["https://github.com/example/repo/pull/42"]' "$tmp/binary-retry.json" > "$tmp/binary-backfilled.json"
+binary_doc=deploy/web/20261201T105324Z
+export FAKE_EXISTING_DOC="$binary_doc"
+export FAKE_EXISTING_FILE="$tmp/binary-backfilled.json"
+bash "$root/hk-record.sh" < "$tmp/binary-retry.json"
+[[ $(cat "$FAKE_CALLS") == "get:$binary_doc" ]]
+[[ ! -s "$FAKE_PUTS" ]]
+unset FAKE_EXISTING_DOC FAKE_EXISTING_FILE
 
 lock_file=$SHIFTGATE_RECORD_LOCK_DIR/shiftgate-record-web.lock
 flock -x "$lock_file" sleep 60 &

@@ -234,7 +234,7 @@ func (r *binaryRun) finishFailure(ctx context.Context, p *state.BinaryIntent, re
 		r.rememberBackup(p)
 	}
 	p.Phase = state.BinaryRollbackFinalizing
-	if err := r.prepareRecord(p, "failure", reason, step, name); err != nil {
+	if err := r.prepareRecord(ctx, p, "failure", reason, step, name); err != nil {
 		return r.recoveryError("%s: save failure: %v", reason, err)
 	}
 	if err := r.finish(ctx, p); err != nil {
@@ -262,7 +262,7 @@ func (r *binaryRun) restore(ctx context.Context, p *state.BinaryIntent, cause er
 	}
 	if err := r.restorePrevious(ctx, p); err != nil {
 		r.cur.Hold = &state.BinaryHold{Tag: p.Tag, Reason: "start_failed", At: r.now()}
-		if saveErr := r.prepareRecord(p, "failure", "rollback_restore", "rollback_restore", "restore"); saveErr != nil {
+		if saveErr := r.prepareRecord(ctx, p, "failure", "rollback_restore", "rollback_restore", "restore"); saveErr != nil {
 			return r.recoveryError("restore failed (%v); save failure: %v", err, saveErr)
 		}
 		if !p.RecordHandled {

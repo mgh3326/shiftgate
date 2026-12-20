@@ -217,7 +217,7 @@ warning on shiftgate's stderr and preserve the operation result.
 | `failed_step` | Swap log result on failure, such as `unhealthy` or `pull_failed`, otherwise `null`. |
 | `failed_step_name` | Swap log error text on failure when available, otherwise `null`. |
 | `head_sha` | Target image's `org.opencontainers.image.revision` label if it is 40 hexadecimal characters, otherwise `null`. |
-| `included_prs` | `[]` |
+| `included_prs` | Container records send `[]`. Release-binary records list sorted, unique URLs for merged PRs on the default branch whose merge commits are between the previous installed tag commit and `head_sha`; rollback records send `[]`. If the previous commit is unknown, GitHub cannot be read completely, or the lookup times out, the record sends `[]` and logs the reason. |
 | `job_id` | `null` |
 | `previous_ref` | The same revision label from the source slot's image when available and valid, otherwise `null`. |
 | `release` | `null` |
@@ -230,6 +230,8 @@ warning on shiftgate's stderr and preserve the operation result.
 The [example hook](examples/record/hk-record.sh) uses `jq` and `handoffkeep`
 to store the original payload under `deploy/<service>/<UTC yyyymmddThhmmssZ>`.
 Install it at the absolute path configured in `record.command` and make it executable.
+The [included PR backfill](examples/record/backfill-included-prs.sh) previews
+older empty release-binary records by default; pass `--commit` to update them.
 두 호스트에서 `shiftgate` 자체를 실행할 때는 같은 서비스 이름의 기록을 같은 초에 쓰면 경쟁이 남을 수 있으므로, 구분이 필요하면 서비스 이름을 다르게 지정하세요.
 
 ## Image layout and pull reports

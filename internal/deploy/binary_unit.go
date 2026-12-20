@@ -296,7 +296,7 @@ func (r *binaryRun) resumeUnitRollback(ctx context.Context, p *state.BinaryInten
 	defer cancel()
 
 	if p.Previous == nil {
-		return r.failUnitRollback(p, "rollback_restore", unitRestore, errors.New("missing previous build"))
+		return r.failUnitRollback(ctx, p, "rollback_restore", unitRestore, errors.New("missing previous build"))
 	}
 	for replay := true; ; replay = false {
 		step := p.RollbackStep
@@ -412,7 +412,7 @@ func (r *binaryRun) resumeUnitRollback(ctx context.Context, p *state.BinaryInten
 				// replacement process before accepting its health.
 				p.RollbackStep, p.RollbackPID = unitPinPID, 0
 			}
-			return r.failUnitRollback(p, failed, step, err)
+			return r.failUnitRollback(ctx, p, failed, step, err)
 		}
 		if next == "" {
 			rewound, err := r.finishUnitRollback(ctx, p)
@@ -453,7 +453,7 @@ func (r *binaryRun) holdUnitFailure(p *state.BinaryIntent) string {
 	return reason
 }
 
-func (r *binaryRun) failUnitRollback(p *state.BinaryIntent, failed, step string, cause error) error {
+func (r *binaryRun) failUnitRollback(ctx context.Context, p *state.BinaryIntent, failed, step string, cause error) error {
 	r.holdUnitFailure(p)
 	var forward, rollback json.RawMessage
 	var err error
@@ -548,7 +548,7 @@ func (r *binaryRun) finishUnitRollback(ctx context.Context, p *state.BinaryInten
 	r.cur.Install(*p.Previous)
 	p.Phase = state.BinaryRollbackFinalizing
 	_, step := unitForwardFailure(p.FailedStep)
-	if err := r.prepareRecord(p, "failure", reason, step, p.FailedStep); err != nil {
+	if err := r.prepareRecord(ctx, p, "failure", reason, step, p.FailedStep); err != nil {
 		return false, err
 	}
 	r.checkpoint(binaryCheckpoint(state.BinaryRollbackFinalizing))
