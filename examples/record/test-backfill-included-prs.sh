@@ -76,6 +76,7 @@ cat > "$tmp/docs.json" <<'JSON'
   {"id":2,"key":"deploy/web/20261201T103000Z","body":"{\"result\":\"failure\",\"source\":\"shiftgate deploy op failed\",\"release\":\"v1.1.0\",\"head_sha\":\"9999999999999999999999999999999999999999\",\"deployed_ref\":\"tool-v1.1.0@sha256:failed\",\"previous_ref\":\"tool-v1.0.0@sha256:prior\",\"included_prs\":[]}"},
   {"id":3,"key":"deploy/web/20261201T110000Z","body":"{\"result\":\"success\",\"source\":\"shiftgate follow op current\",\"release\":\"v1.2.0\",\"head_sha\":\"2222222222222222222222222222222222222222\",\"deployed_ref\":\"tool-v1.2.0@sha256:current\",\"previous_ref\":\"tool-v1.0.0@sha256:prior\",\"included_prs\":[]}"},
   {"id":4,"key":"deploy/web/20261201T120000Z","body":"{\"result\":\"success\",\"source\":\"shiftgate rollback op rollback\",\"release\":\"v1.0.0\",\"head_sha\":\"1111111111111111111111111111111111111111\",\"deployed_ref\":\"tool-v1.0.0@sha256:prior\",\"previous_ref\":\"tool-v1.2.0@sha256:current\",\"included_prs\":[]}"},
+  {"id":6,"key":"deploy/web/2026-11-05T1957-v0.9.0","body":"# hand-written deploy note\nnot JSON"},
   {"id":5,"key":"deploy/web/20261201T130000Z","body":"{\"result\":\"success\",\"source\":\"shiftgate follow op container\",\"release\":null,\"head_sha\":\"3333333333333333333333333333333333333333\",\"deployed_ref\":\"image@sha256:container\",\"previous_ref\":\"image@sha256:old\",\"included_prs\":[]}"}
 ]
 JSON
