@@ -556,15 +556,22 @@ binaries:
       preflight:
         - ["{candidate}", "catalog", "list"]
         - ["{candidate}", "plan", "--grade", "B", "--t", "T2", "--role", "implementer", "--json"]
-      gate: ["/usr/local/bin/panewire", "hub", "restart-gate"]
+      gate: ["/usr/local/bin/panewire", "hub", "restart-gate", "--json", "--operation", "{op_id}", "--phase", "{gate_phase}"]
       before_start:                       # after stop, before start: the MySQL dump and the inbox copy
         - ["/home/opc/panewire-hub/bin/predeploy-dump.sh", "{tag}", "{op_id}"]
-      ready: ["/usr/local/bin/panewire", "hub", "ready", "--timeout", "3m"]
+      ready: ["/usr/local/bin/panewire", "hub", "ready", "--timeout", "3m", "--operation", "{op_id}", "--phase", "{phase}"]
       health: ["/usr/bin/curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:9377/healthz"]
       after_ready: ["/home/opc/panewire-hub/bin/postdeploy-errors.sh", "{tag}"]
     health_window: {duration: 2m, interval: 5s}
     timeout: 45m
 ```
+
+The gate, the dump and `ready` share one `{op_id}`: the locked gate binds the
+incumbent hub instance to that operation, the dump pins that instance's cohort,
+and `ready` checks the same operation in `{phase}`. The incumbent hub must
+already run a panewire release with phase-aware `restart-gate` and the
+operation-capable hook CLI (panewire `docs/hub-drain.md`, "shiftgate hooks for
+the hub").
 
 #### Self-follow
 
