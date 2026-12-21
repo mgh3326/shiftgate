@@ -44,7 +44,7 @@ func (s binaryUnitStatus) stopped() bool {
 // stopForSwitch runs the authoritative gate and takes the unit down, then runs
 // the before_start hooks. Nothing is switched when it returns an error.
 func (r *binaryRun) stopForSwitch(ctx context.Context, p *state.BinaryIntent) (*BinaryResult, error) {
-	if rc := r.hook(ctx, p, "forward", "gate", r.bin.Hooks.Gate, 0); rc != 0 {
+	if rc := r.gate(ctx, p, gatePhaseLocked); rc != 0 {
 		p.GateExitCode = rc
 		if err := r.saveIntent(p); err != nil {
 			return nil, err

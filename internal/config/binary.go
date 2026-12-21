@@ -452,7 +452,7 @@ func (b *Binary) validateLifecycle(where string, bad func(string, ...any)) {
 		{"restart", "", b.Restart},
 		{"stop", "", b.Stop},
 		{"start", "", b.Start},
-		{"hooks.gate", "", b.Hooks.Gate},
+		{"hooks.gate", "{gate_phase}", b.Hooks.Gate},
 		{"hooks.ready", "{unit}", b.Hooks.Ready},
 		{"hooks.after_ready", "", b.Hooks.AfterReady},
 		{"hooks.health", "{pid}", b.Hooks.Health},

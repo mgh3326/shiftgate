@@ -377,7 +377,7 @@ func (r *binaryRun) runBinary(ctx context.Context, op, tag string) (*BinaryResul
 		return nil, lockErr(err)
 	}
 	r.host = host
-	if rc := r.hook(ctx, p, "forward", "gate", r.bin.Hooks.Gate, 0); rc != 0 {
+	if rc := r.gate(ctx, p, gatePhaseEarly); rc != 0 {
 		r.removeDownload(p)
 		return r.gateResult(p, rc)
 	}

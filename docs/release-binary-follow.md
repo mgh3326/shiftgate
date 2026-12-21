@@ -93,7 +93,7 @@ binaries:
       preflight:                          # H2: the candidate against live data; nothing changed yet
         - ["{candidate}", "catalog", "list"]
         - ["{candidate}", "plan", "--grade", "B", "--t", "T2", "--role", "implementer", "--json"]
-      gate: ["/usr/local/bin/panewire", "hub", "restart-gate"]                 # H3, H4
+      gate: ["/usr/local/bin/panewire", "hub", "restart-gate", "--phase", "{gate_phase}"]  # H3, H4 (panewire v0.0.939+)
       before_start: [["/home/opc/panewire-hub/bin/predeploy-dump.sh", "{tag}"]]  # H5: dump and inbox copy, both or fail
       ready: ["/usr/local/bin/panewire", "hub", "ready", "--timeout", "3m"]    # H8 six in a row, H9 nodes back
       health: ["/usr/bin/curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:9377/healthz"]
@@ -104,7 +104,7 @@ binaries:
 
 Hooks are argv, run directly (no shell). Placeholders: `{candidate}` (the
 downloaded file), `{path}` (the installed path), `{tag}`, `{previous_tag}`,
-`{sha8}`/`{sha12}` (tag commit), `{op_id}` (the intent's operation id, stable across replay and `recover`), `{phase}` (`forward`, or `rollback` in step 10), `{unit}` (the unit name) for `ready`, and `{pid}` for `health`: the MainPID shiftgate pins before `ready` and checks again after it and through the window.
+`{sha8}`/`{sha12}` (tag commit), `{op_id}` (the intent's operation id, stable across replay and `recover`), `{phase}` (`forward`, or `rollback` in step 10), `{unit}` (the unit name) for `ready`, `{gate_phase}` for `gate` (`early` in step 6, `locked` in step 8; the early check must be read-only), and `{pid}` for `health`: the MainPID shiftgate pins before `ready` and checks again after it and through the window.
 
 | hook | step | rc 0 | rc 3 | other rc |
 |---|---|---|---|---|
