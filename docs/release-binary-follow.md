@@ -93,9 +93,9 @@ binaries:
       preflight:                          # H2: the candidate against live data; nothing changed yet
         - ["{candidate}", "catalog", "list"]
         - ["{candidate}", "plan", "--grade", "B", "--t", "T2", "--role", "implementer", "--json"]
-      gate: ["/usr/local/bin/panewire", "hub", "restart-gate", "--phase", "{gate_phase}"]  # H3, H4 (panewire v0.0.939+)
-      before_start: [["/home/opc/panewire-hub/bin/predeploy-dump.sh", "{tag}"]]  # H5: dump and inbox copy, both or fail
-      ready: ["/usr/local/bin/panewire", "hub", "ready", "--timeout", "3m"]    # H8 six in a row, H9 nodes back
+      gate: ["/usr/local/bin/panewire", "hub", "restart-gate", "--json", "--operation", "{op_id}", "--phase", "{gate_phase}"]  # H3, H4: early check read-only, locked check binds the incumbent to {op_id} (panewire v0.0.939+)
+      before_start: [["/home/opc/panewire-hub/bin/predeploy-dump.sh", "{tag}", "{op_id}"]]  # H5: pins the cohort of the instance the gate bound to {op_id}; dump and inbox copy, both or fail
+      ready: ["/usr/local/bin/panewire", "hub", "ready", "--timeout", "3m", "--operation", "{op_id}", "--phase", "{phase}"]    # H8 six in a row, H9 nodes back, for the same operation
       health: ["/usr/bin/curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:9377/healthz"]
       after_ready: ["/home/opc/panewire-hub/bin/postdeploy-errors.sh", "{tag}"]  # H10: runs right after ready (the H9 gate); waits 20 s, stores the count itself
     health_window: {duration: 2m, interval: 5s}
