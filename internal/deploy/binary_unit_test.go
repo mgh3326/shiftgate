@@ -62,7 +62,7 @@ echo HIDDEN-HOOK-STDERR >&2
 	b.Restart = command("restart", "{path}")
 	b.Hooks = config.BinaryHooks{
 		Preflight: [][]string{command("preflight", "{candidate}", "{path}", "{tag}", "{previous_tag}", "{sha8}", "{sha12}")},
-		Gate:      command("gate"), Ready: command("ready", "{unit}"),
+		Gate:      command("gate", "{gate_phase}"), Ready: command("ready", "{unit}"),
 		AfterReady: command("after_ready"), Health: command("health", "{pid}"),
 	}
 	b.HealthWindow = &config.BinaryHealthWindow{Duration: config.Duration(60 * time.Millisecond), Interval: config.Duration(20 * time.Millisecond)}
@@ -73,7 +73,7 @@ echo HIDDEN-HOOK-STDERR >&2
 	id := f.state().LastOp.OpID
 	fixed := []string{
 		"preflight " + id + " forward " + filepath.Join(f.gate.Store.Dir, "tool", "dl", f.latest, "tool_"+f.latest) + " " + f.path + " v1.1.0 v1.0.0 " + testCommit[:8] + " " + testCommit[:12],
-		"gate " + id + " forward", "gate " + id + " forward", "restart " + id + " forward " + f.path,
+		"gate " + id + " forward early", "gate " + id + " forward locked", "restart " + id + " forward " + f.path,
 		"ready " + id + " forward tool.service", "after_ready " + id + " forward",
 	}
 	lines := strings.Split(strings.TrimSpace(f.read(trace)), "\n")

@@ -14,7 +14,7 @@ import (
 	"github.com/mgh3326/shiftgate/internal/state"
 )
 
-func (r *binaryRun) hook(ctx context.Context, p *state.BinaryIntent, phase, name string, template []string, pid int) int {
+func (r *binaryRun) hook(ctx context.Context, p *state.BinaryIntent, phase, name string, template []string, pid int, extra ...string) int {
 	if len(template) == 0 {
 		return 0
 	}
@@ -25,11 +25,24 @@ func (r *binaryRun) hook(ctx context.Context, p *state.BinaryIntent, phase, name
 	if r.bin.Unit != nil {
 		unit = r.bin.Unit.Name
 	}
-	argv := r.binaryArgv(template, p.Candidate, p.OpID, phase, previousTag, "{unit}", unit, "{pid}", strconv.Itoa(pid))
+	argv := r.binaryArgv(template, p.Candidate, p.OpID, phase, previousTag, append([]string{"{unit}", unit, "{pid}", strconv.Itoa(pid)}, extra...)...)
 	// The operation's context already caps the time available to this hook.
 	rc, _ := runHostCommand(ctx, argv, r.bin.Timeout.D(), nil, r.lock.File(), r.host.File())
 	r.logf("%s: hook %s: rc %d", r.bin.Name, name, rc)
 	return rc
+}
+
+// Gate phases for the {gate_phase} placeholder. The early check runs under
+// the host lock before anything is installed and must not change state; the
+// locked check is the authoritative one right before the switch.
+const (
+	gatePhaseEarly  = "early"
+	gatePhaseLocked = "locked"
+)
+
+// gate runs hooks.gate for one of the two gate checks.
+func (r *binaryRun) gate(ctx context.Context, p *state.BinaryIntent, gatePhase string) int {
+	return r.hook(ctx, p, "forward", "gate", r.bin.Hooks.Gate, 0, "{gate_phase}", gatePhase)
 }
 
 type binaryGateRefusal int
@@ -40,7 +53,7 @@ func (r *binaryRun) authorizeSwitch(ctx context.Context, p *state.BinaryIntent) 
 	// A unit with stop and start ran the gate before it stopped; the stopped
 	// service must not be asked again.
 	if p.Phase == state.BinaryStarting && !r.bin.SplitLifecycle() {
-		if rc := r.hook(ctx, p, "forward", "gate", r.bin.Hooks.Gate, 0); rc != 0 {
+		if rc := r.gate(ctx, p, gatePhaseLocked); rc != 0 {
 			return binaryGateRefusal(rc)
 		}
 	}

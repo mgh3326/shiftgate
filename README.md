@@ -470,8 +470,10 @@ Lifecycle commands take argv with an absolute executable path. They accept
 `{candidate}` (the candidate file), `{path}` (the installed path), `{tag}`,
 `{previous_tag}`, `{sha8}` and `{sha12}` (tag commit prefixes), `{op_id}`
 (the journaled operation ID), and `{phase}` (`forward`, or `rollback` while
-the previous build is restored). Only `ready` accepts `{unit}`, and only
-`health` accepts `{pid}`.
+the previous build is restored). Only `ready` accepts `{unit}`, only
+`health` accepts `{pid}`, and only `gate` accepts `{gate_phase}`: `early` for
+the first check under the host lock, which must not change state, and
+`locked` for the authoritative check right before the switch.
 
 - `preflight` runs a list of commands before staging. A failure holds the release.
 - `gate` runs before staging and again under the host lock before switching.

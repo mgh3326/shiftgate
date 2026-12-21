@@ -162,6 +162,19 @@ func TestBinaryStopStartDeployment(t *testing.T) {
 	}
 }
 
+// hk 9618: the early gate check and the authoritative check before the stop
+// see {gate_phase} early and locked.
+func TestBinaryStopGatePhase(t *testing.T) {
+	f := newLayoutFixture(t, stopLayouts[0])
+	b, trace := f.splitUnit("", 0)
+	b.Hooks.Gate[len(b.Hooks.Gate)-1] = "{gate_phase}"
+	f.follow(0, FollowDeployed, "")
+	f.assertInstalled("v1.1.0")
+	f.assertSteps(trace, f.state().LastOp.OpID,
+		"gate forward v1.0.0 early", "gate forward v1.0.0 locked",
+		"stop forward v1.0.0 -", "start forward v1.1.0 -", "ready forward v1.1.0 -", "health forward v1.1.0 42")
+}
+
 func (f *releaseFixture) previousRefFor(layout string) any {
 	if layout == "symlink" {
 		return "local:" + oldLinkTarget + "@sha256:" + testSum(f.assets["v1.0.0"])

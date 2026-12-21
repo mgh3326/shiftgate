@@ -125,6 +125,7 @@ func TestCLIBinaryStopStartConfig(t *testing.T) {
 		{"relative before_start", unit + stop + start + "    hooks: {before_start: [[hook.sh]]}\n", "hooks.before_start[0] must start with an absolute path"},
 		{"pid in before_start", unit + stop + start + "    hooks: {before_start: [[/usr/bin/true, '{pid}']]}\n", "placeholder {pid}"},
 		{"unit in start", unit + stop + "    start: [/usr/bin/true, '{unit}']\n", "placeholder {unit}"},
+		{"gate_phase outside gate", unit + stop + start + "    hooks: {before_start: [[/usr/bin/true, '{gate_phase}']]}\n", "placeholder {gate_phase}"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if code, out := binaryCLI(t, binaryEntry+tc.extra).run("follow", "tool"); code != 78 || !strings.Contains(out, tc.message) {
@@ -133,7 +134,7 @@ func TestCLIBinaryStopStartConfig(t *testing.T) {
 		})
 	}
 	t.Run("accepted", func(t *testing.T) {
-		hooks := "    hooks: {before_start: [[/usr/bin/true, '{tag}', '{op_id}', '{phase}']]}\n"
+		hooks := "    hooks: {before_start: [[/usr/bin/true, '{tag}', '{op_id}', '{phase}']], gate: [/usr/bin/true, --phase, '{gate_phase}']}\n"
 		if code, out := binaryCLI(t, binaryEntry+unit+stop+start+hooks).run("status", "--json"); code != 0 {
 			t.Fatalf("stop, start and before_start refused: exit %d, %s", code, out)
 		}
