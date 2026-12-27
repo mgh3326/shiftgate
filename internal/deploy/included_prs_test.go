@@ -227,27 +227,34 @@ func TestBinaryRecordLookupAndDeliveryShareDeadline(t *testing.T) {
 	f := newReleaseFixture(t)
 	f.old()
 	initIncludedPRState(t, f)
-	budget := config.Duration(40 * time.Millisecond)
+	budget := config.Duration(time.Minute)
 	f.gate.Cfg.Record.Timeout = &budget
 	var requests atomic.Int32
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		requests.Add(1)
-		<-req.Context().Done()
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 	}))
 	defer api.Close()
 	f.gate.GitHubBaseURL = api.URL
 	previous, head := strings.Repeat("1", 40), strings.Repeat("2", 40)
 	p := &state.BinaryIntent{OpID: "0123456789abcdef", Op: "follow", Tag: "v1.1.0", Phase: state.BinaryFinalizing,
 		InstallPath: f.path, Previous: &state.BinaryRelease{Tag: "v1.0.0", Commit: &previous}, Candidate: state.BinaryRelease{Tag: "v1.1.0", Commit: &head}}
-	run := &binaryRun{Gate: f.gate, bin: f.gate.Cfg.Binary("tool"), cur: f.state(), path: f.path}
+	var deadlines []time.Time
+	run := &binaryRun{
+		Gate: f.gate, bin: f.gate.Cfg.Binary("tool"), cur: f.state(), path: f.path,
+		withDeadline: func(ctx context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
+			deadlines = append(deadlines, deadline)
+			return context.WithDeadline(ctx, deadline)
+		},
+	}
 	if err := run.prepareRecord(context.Background(), p, "success", "", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	deliveryCtx, cancel := run.recordContext(context.Background())
 	defer cancel()
 	deadline, ok := deliveryCtx.Deadline()
-	if !ok || !deadline.Equal(run.recordDeadline) || deliveryCtx.Err() != context.DeadlineExceeded || requests.Load() != 1 {
-		t.Fatalf("lookup and delivery did not share the expired record deadline: deadline=%v shared=%v err=%v requests=%d", deadline, run.recordDeadline, deliveryCtx.Err(), requests.Load())
+	if !ok || !deadline.Equal(run.recordDeadline) || len(deadlines) != 2 || !deadlines[0].Equal(run.recordDeadline) || !deadlines[1].Equal(run.recordDeadline) || requests.Load() != 1 {
+		t.Fatalf("lookup and delivery did not share the record deadline: deadline=%v shared=%v calls=%v requests=%d", deadline, run.recordDeadline, deadlines, requests.Load())
 	}
 }
 

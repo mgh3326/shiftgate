@@ -52,6 +52,7 @@ type binaryRun struct {
 	records        []binaryRecordAttempt
 	finalizeOp     string
 	recordDeadline time.Time
+	withDeadline   func(context.Context, time.Time) (context.Context, context.CancelFunc)
 }
 
 type binaryRecordAttempt struct {
@@ -681,7 +682,7 @@ func (r *binaryRun) prepareRecord(ctx context.Context, p *state.BinaryIntent, ou
 		}
 		if outcome == "success" && p.Op != "rollback" && payload != nil {
 			r.recordDeadline = time.Now().Add(r.Cfg.Record.Timeout.D())
-			lookupCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), r.recordDeadline)
+			lookupCtx, cancel := r.deadlineContext(context.WithoutCancel(ctx), r.recordDeadline)
 			prs, lookupReason := r.includedPRs(lookupCtx, p.Previous, p.Candidate.Commit)
 			cancel()
 			if lookupReason != "" {
@@ -806,5 +807,12 @@ func (r *binaryRun) recordContext(ctx context.Context) (context.Context, context
 	if r.recordDeadline.IsZero() {
 		return ctx, func() {}
 	}
-	return context.WithDeadline(ctx, r.recordDeadline)
+	return r.deadlineContext(ctx, r.recordDeadline)
+}
+
+func (r *binaryRun) deadlineContext(ctx context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
+	if r.withDeadline != nil {
+		return r.withDeadline(ctx, deadline)
+	}
+	return context.WithDeadline(ctx, deadline)
 }
